@@ -104,16 +104,23 @@ template's later changes.
 
 - **Hooks**: [prek](https://github.com/j178/prek) runs the hooks of
   `.pre-commit-config.yaml` on each commit: biome, pyproject-fmt, ruff, mypy,
-  the pre-commit-hooks checks and zizmor. [autofix.ci](https://autofix.ci) runs
+  check-comments, the pre-commit-hooks checks and zizmor. [autofix.ci](https://autofix.ci) runs
   them on each pull request and commits the fixes it can make.
   `.git-blame-ignore-revs` lists the reformat commits:
   `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
 - **Linter and formatter**: `ruff check` and `ruff format`, 120 characters a
   line, with the template's rules (`[tool.ruff]` in `pyproject.toml`). Imports
   are absolute.
+- **Comments (`src/gatac/`)**: `ci/check_comments.py` enforces no prose
+  comments (and no standalone non-docstring string statements) in `src/gatac/`
+  and its embedded CUDA kernels. Only bare tooling directives (`# noqa[: CODES]`,
+  `# type: ignore[codes]`, `# pragma: no cover`) and explicitly sourced external
+  quirks (`# QUIRK(<source>): <reason>`, e.g. pinned library/GPU bugs or
+  upstream parity) are allowed. Keep docstrings for caller-visible contracts;
+  `tests/` and config files are out of scope.
 - **Type hints**: mypy checks `src` and `tests`. RAPIDS and the other GPU
   libraries count as untyped (`[tool.mypy]`); a `type: ignore` names its error
-  code and why.
+  code.
 - **Docstrings**: NumPy style, each with a one-line summary
 
 ```bash
