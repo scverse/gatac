@@ -44,8 +44,8 @@ jobs:
           fi
           tail -1 err.txt
           grep -q "gatac\[rapids-cu12\]" err.txt
-      - name: Test the comment linter
-        run: uvx pytest -o addopts= --noconftest tests/regression/test_check_comments.py
+      - name: Test the comment linter and the release notes
+        run: uvx pytest -o addopts= --noconftest tests/regression/test_check_comments.py tests/regression/test_release_notes.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

@@ -16,5 +16,5 @@
 ## Repository Hygiene
 
 - **Submodules:** `reproducibility/` and `tutorials/` are separate git submodules; never edit them in place.
-- **Release notes:** User-visible changes add a one-line bullet to the `the-future` file in `docs/release-notes/` (format in `docs/contributing.md`).
-- **Template files:** Files outside `[tool.cruft].skip` belong to `cookiecutter-scverse` and are overwritten on `cruft update`.
+- **Release notes:** User-visible changes add a one-line bullet to the next version's page, `docs/release-notes/X.Y.Z.md` whose heading says `the-future` (format in `docs/contributing.md`). Never edit `blank.md` or a released version's page; `tests/regression/test_release_notes.py` checks the layout.
+- **Template files:** Files outside `[tool.cruft].skip` in `pyproject.toml` (e.g. `pyproject.toml` itself, `.pre-commit-config.yaml`, `docs/conf.py`, `.readthedocs.yaml`, `.github/workflows/autofix.yaml`) receive `cookiecutter-scverse` updates as a patch on `cruft update`: keep edits to them small and self-contained so the patch still applies, and never edit `.cruft.json` by hand.

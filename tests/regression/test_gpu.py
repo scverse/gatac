@@ -43,7 +43,7 @@ def test_bincount_edge_cases():
     assert bincount(cp.zeros(0, cp.int32), minlength=3).get().tolist() == [0, 0, 0]
     assert bincount(cp.asarray([4, 1, 1], cp.int32)).get().tolist() == [0, 2, 0, 0, 1]
     assert bincount(cp.asarray([True, False, True])).get().tolist() == [1, 2]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="non-negative"):
         bincount(cp.asarray([-1, 2]))
     with pytest.raises(TypeError):
         bincount(cp.asarray([1.0]))

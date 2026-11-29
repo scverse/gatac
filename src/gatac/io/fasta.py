@@ -196,9 +196,10 @@ def _load_index(fasta: Path) -> dict[str, tuple[int, int, int, int]]:
     fai = Path(str(fasta) + ".fai")
     if fai.exists() and fai.stat().st_mtime >= fasta.stat().st_mtime:
         index = {}
-        for line in open(fai):
-            fields = line.split("\t")
-            index[fields[0]] = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
+        with open(fai) as fh:
+            for line in fh:
+                fields = line.split("\t")
+                index[fields[0]] = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
         return index
     index = _build_index(fasta)
     tmp = fai.with_name(f"{fai.name}.{os.getpid()}.tmp")

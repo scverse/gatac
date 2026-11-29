@@ -527,8 +527,7 @@ class FragmentFile:
         options = pa_csv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
         tmp_path = output_path.with_name(output_path.name + ".tmp")
         try:
-            out = _BgzfWriter(tmp_path, compresslevel) if output_path.suffix == ".gz" else open(tmp_path, "wb")
-            with out:
+            with _BgzfWriter(tmp_path, compresslevel) if output_path.suffix == ".gz" else open(tmp_path, "wb") as out:
                 stored = self._barcode_table(["bc_name"])["bc_name"]
                 for table in self._iter_arrow(1_000_000, stored):
                     sink = pa.BufferOutputStream()
@@ -583,7 +582,7 @@ class _BgzfWriter:
     """Write BGZF: gzip members of at most 64 KiB, compressed on a thread pool."""
 
     def __init__(self, path: Path, compresslevel: int = 6):
-        self._fh = open(path, "wb")
+        self._fh = open(path, "wb")  # noqa: SIM115
         self._level = compresslevel
         self._pending = b""
         self._pool = ThreadPoolExecutor(min(8, os.process_cpu_count() or 1))

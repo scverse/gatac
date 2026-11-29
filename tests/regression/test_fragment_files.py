@@ -260,7 +260,7 @@ def test_batch_prefixes_and_no_partial_file(data, tmp_path):
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["frags.parquet", "other.parquet"]
     bad = pd.DataFrame({"barcode": ["not-in-file"], "n_unique": [1], "n_total": [1]})
     target = tmp_path / "bad.parquet"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="barcode statistics"):
         ga.io.fragments.write_fragments(lambda: FragmentFile(data["path"]).iter_arrow(), target, barcode_stats=bad)
     assert not target.exists() and not list(tmp_path.glob("bad.parquet*"))
 

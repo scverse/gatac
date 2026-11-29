@@ -42,7 +42,7 @@ def test_different_seed_different_background():
 def test_default_still_follows_global_state():
     pytest.importorskip("cuml")
     adata = _peaks()
-    np.random.seed(3)
+    np.random.seed(3)  # noqa: NPY002
     first = _background(adata)
-    np.random.seed(3)
+    np.random.seed(3)  # noqa: NPY002
     assert np.array_equal(first, _background(adata))

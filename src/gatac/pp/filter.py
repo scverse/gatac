@@ -31,7 +31,7 @@ def filter_fragments(
     filter_query: str | None = None,
     barcode_column: str = "barcode",
     barcode_prefix: str | list[str] | None = None,
-    row_groups_per_batch: int = 64,
+    row_groups_per_batch: int = 64,  # noqa: ARG001
     chrom_sizes: dict | object | str | None = None,
     workers: int | str = "auto",
 ) -> Path | list[Path]:
@@ -177,9 +177,7 @@ def filter_fragments(
                 output_path=output_paths[i],
                 valid_barcodes=valid_barcodes,
                 min_fragments_per_cell=min_fragments_per_cell,
-                barcode_column=barcode_column,
                 barcode_prefix=prefixes[i],
-                row_groups_per_batch=row_groups_per_batch,
                 valid_chroms=valid_chroms,
             )
             for i in order
@@ -199,9 +197,7 @@ def _filter_single_file_streaming(
     output_path: Path,
     valid_barcodes: cudf.Series | None = None,
     min_fragments_per_cell: int = 100,
-    barcode_column: str = "barcode",
     barcode_prefix: str | None = None,
-    row_groups_per_batch: int = 64,
     valid_chroms: set | None = None,
 ) -> None:
     """
@@ -221,13 +217,8 @@ def _filter_single_file_streaming(
         ``min_fragments_per_cell``.
     min_fragments_per_cell : int
         Minimum fragments per cell threshold.
-    barcode_column : str
-        Name of the barcode column of the metrics; fragments always use
-        ``barcode``.
     barcode_prefix : str, optional
         Barcode prefix of the output; None keeps the input's.
-    row_groups_per_batch : int
-        Unused; kept for backwards compatibility.
     valid_chroms : set, optional
         Set of valid chromosome names. Fragments on other chromosomes
         will not be counted toward min_fragments_per_cell threshold.
