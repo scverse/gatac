@@ -32,7 +32,27 @@ jobs:
       pull-requests: read
     outputs:
       skip: ${{ steps.mode.outputs.skip }}
+      run_label: ${{ steps.labels.outputs.run }}
     steps:
+      # The labels as they are now, not as they were when the event fired: a
+      # label added just before a push, or a labeled run cancelled by a push,
+      # still counts. Only users with triage access can label a PR.
+      - name: Labels on the PR
+        id: labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT_LABELS: ${{ join(github.event.pull_request.labels.*.name, '\n') }}
+        run: |
+          labels=""
+          if [[ -n "$PR" ]]; then
+            labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name') || labels=$(printf '%b' "$EVENT_LABELS")
+          fi
+          printf '%s\n' "$labels"
+          grep -qx 'run-gpu-ci' <<< "$labels" && echo "run=true" >> "$GITHUB_OUTPUT" || echo "run=false" >> "$GITHUB_OUTPUT"
+          grep -qx 'skip-gpu-ci' <<< "$labels" && echo "skip=true" >> "$GITHUB_OUTPUT" || echo "skip=false" >> "$GITHUB_OUTPUT"
+
       # Skipped in this job rather than with `paths-ignore`, so that CI-Pass and
       # All Tests Green still report (and pass) when there is nothing to test.
       - name: Only non-GPU files changed?
@@ -68,8 +88,8 @@ jobs:
       - name: Decide whether to run or skip GPU CI
         id: mode
         env:
-          LABEL_RUN: ${{ contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') }}
-          SKIP: ${{ contains(github.event.pull_request.labels.*.name, 'skip-gpu-ci') }}
+          LABEL_RUN: ${{ steps.labels.outputs.run }}
+          SKIP: ${{ steps.labels.outputs.skip }}
           SKIP_PATHS: ${{ steps.changes.outputs.skip_paths }}
           PUSH: ${{ github.event_name == 'push' }}
           DEPENDABOT: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -222,7 +242,8 @@ jobs:
   remove-label:
     name: Remove 'run-gpu-ci' Label
     runs-on: ubuntu-latest
-    if: ${{ always() && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') }}
+    needs: check
+    if: ${{ always() && github.event_name == 'pull_request' && needs.check.outputs.run_label == 'true' }}
     permissions:
       pull-requests: write
     steps:
