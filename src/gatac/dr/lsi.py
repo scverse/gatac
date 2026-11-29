@@ -1012,8 +1012,6 @@ def _tfidf_host_chunked(
         d_indices = cp.asarray(X.indices[d0:d1].astype(np.int32))
         d_indptr = cp.asarray((X.indptr[start : end + 1] - d0).astype(np.int32))
 
-        # QUIRK(numpy.add.reduceat): equal adjacent offsets return the element instead of 0,
-        # silently mis-summing empty rows; reuse _cell_depth on device instead.
         chunk_view = cusp.csr_matrix((d_data, d_indices, d_indptr), shape=(n_rows, X.shape[1]))
         depth = _cell_depth(chunk_view, binarize)
         inv_depth = (cp.float32(1.0) / cp.maximum(depth, 1.0)).astype(cp.float32)
@@ -1059,8 +1057,6 @@ def _project(model: LSIModel, X_new, already_subset: bool = False) -> tuple[np.n
         inv_depth=inv_depth,
     )
 
-    # QUIRK(cuSPARSE): use deterministic _spmm for held-out projection so outputs stay bitwise reproducible
-    # (cuSPARSE SpMM drifted 1e-4 on the 179 held-out PBMC cells).
     loadings = cp.asarray(model.feature_loadings, dtype=cp.float32)
     emb = _spmm(Xg, loadings) if Xg.dtype == cp.float32 else Xg.dot(loadings)
     if not model.scale_by_sv:

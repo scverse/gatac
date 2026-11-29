@@ -203,14 +203,16 @@ def _load_index(fasta: Path) -> dict[str, tuple[int, int, int, int]]:
         return index
     index = _build_index(fasta)
     tmp = fai.with_name(f"{fai.name}.{os.getpid()}.tmp")
+    created = False
     try:
         with open(tmp, "w") as f:
+            created = True
             f.writelines(f"{c}\t{n}\t{o}\t{lb}\t{lw}\n" for c, (n, o, lb, lw) in index.items())
         os.replace(tmp, fai)
     except OSError as e:
-        # QUIRK(gVisor / Modal): unlinking a missing file in a read-only dir raises EACCES, not FileNotFoundError.
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+        if created:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
         logger.info(f"Could not write {fai} ({e}); the index is kept in memory")
     return index
 

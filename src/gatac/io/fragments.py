@@ -636,7 +636,6 @@ def _categorical_from_ids(ids: cp.ndarray, names: np.ndarray) -> cudf.Series:
     The categories are the observed names, sorted, as
     ``astype('category')`` on the strings gives.
     """
-    # QUIRK(CuPy 14.0.1): unweighted cp.bincount hits CUB histogram crash above ~5M bins.
     seen = cp.zeros(len(names), dtype=cp.bool_)
     seen[ids] = True
     present = cp.flatnonzero(seen).get()

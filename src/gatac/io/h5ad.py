@@ -63,11 +63,7 @@ def read_h5ad(
             raise ValueError("anndata reads this file (backed or with its own arguments): to_gpu does not apply")
         return ad.read_h5ad(filename, backed=backed, **kwargs)
 
-    # QUIRK(anndata < 0.11): read_dispatched moved between anndata.experimental and anndata.io.
-    try:
-        from anndata.experimental import read_dispatched
-    except ImportError:  # pragma: no cover
-        from anndata.io import read_dispatched  # type: ignore[attr-defined,no-redef]
+    from anndata.experimental import read_dispatched
 
     from . import _h5counts
 

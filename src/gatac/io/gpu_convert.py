@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 import os
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -153,9 +153,12 @@ def _copy_spans(src, dst, src_off, dst_off, size) -> None:
 
 
 def _nvcomp():
-    # QUIRK(nvidia namespace pkg): some environments ship a non-namespace nvidia/__init__.py hiding sibling installs.
+    # QUIRK(cuDF / nvCOMP): import cudf before nvidia.nvcomp so cuDF loads its pinned libnvcomp first.
     import sys
 
+    import cudf  # noqa: F401
+
+    # QUIRK(nvidia namespace pkg): some environments ship a non-namespace nvidia/__init__.py hiding sibling installs.
     import nvidia
 
     for p in sys.path:
@@ -243,6 +246,66 @@ def _bgzf_blocks(buf, eof: bool):
     return cand, bsize, isize, int(cand[-1] + bsize[-1])
 
 
+def _inflate_raw_deflate(
+    buf,
+    src_off: np.ndarray,
+    pay: np.ndarray,
+    out_sizes: np.ndarray,
+    codec,
+    nvcomp,
+    *,
+    check_sizes: Callable[[np.ndarray], None] | None = None,
+    on_decode_error: Callable[[Exception], Exception] | None = None,
+):
+    """Inflate ``len(pay)`` raw Deflate spans from ``buf`` into one contiguous device byte buffer."""
+    import cupy as cp
+
+    k = len(pay)
+    # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
+    aligned_off = np.zeros(k, np.int64)
+    aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
+    aligned = cp.empty(int(aligned_off[-1] + pay[-1] + 8), cp.uint8)
+    _copy_spans(buf, aligned, src_off, aligned_off, pay)
+    out_off = np.zeros(k, np.int64)
+    out_off[1:] = np.cumsum(out_sizes)[:-1]
+    out = cp.empty(int(out_sizes.sum()), cp.uint8)
+    stream = cp.cuda.get_current_stream()
+    if _nvcomp_major(nvcomp) >= 6:
+        srcs = nvcomp.as_arrays(aligned, aligned_off.tolist(), pay.tolist(), stream.ptr)
+        outs = nvcomp.as_arrays(out, out_off.tolist(), out_sizes.tolist(), stream.ptr)
+        try:
+            codec.decode(srcs, out=outs)
+        except (ValueError, RuntimeError) as e:
+            if on_decode_error is not None:
+                raise on_decode_error(e) from None
+            raise
+        got = np.asarray(outs.buffer_sizes, np.int64)
+        if check_sizes is not None:
+            check_sizes(got)
+        return out
+    # QUIRK(nvCOMP 5 / cuDF 26.02-26.10): decode allocates new output buffers that must be gathered by pointer.
+    base = aligned.data.ptr
+    views = [_DeviceSpan(base + o, p) for o, p in zip(aligned_off.tolist(), pay.tolist())]
+    try:
+        outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
+        ifaces = [o.__cuda_array_interface__ for o in outs]
+    except (ValueError, RuntimeError) as e:
+        if on_decode_error is not None:
+            raise on_decode_error(e) from None
+        raise
+    del views
+    got = np.fromiter((i["shape"][0] for i in ifaces), np.int64, k)
+    if check_sizes is not None:
+        check_sizes(got)
+    ptrs = cp.asarray(np.fromiter((i["data"][0] for i in ifaces), np.uint64, k))
+    _kernel("copy_from_ptrs")(
+        ((k * 32 + 255) // 256,), (256,), (ptrs, out, cp.asarray(out_off), cp.asarray(got), np.int64(k))
+    )
+    # QUIRK(nvCOMP 5): sync before releasing nvCOMP's own output buffers while copy_from_ptrs reads them.
+    stream.synchronize()
+    return out
+
+
 def _inflate_blocks(buf, starts, bsize, isize, codec, nvcomp):
     """Inflate BGZF blocks of ``buf`` on the GPU into one text buffer."""
     import cupy as cp
@@ -255,43 +318,16 @@ def _inflate_blocks(buf, starts, bsize, isize, codec, nvcomp):
     starts, bsize, isize = starts[~empty], bsize[~empty], isize[~empty]
     if starts.size == 0:
         return cp.empty(0, cp.uint8)
-    pay = bsize - _BGZF_HEADER - _BGZF_TRAILER
-    # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
-    aligned_off = np.zeros(pay.size, np.int64)
-    aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
-    aligned = cp.empty(int(aligned_off[-1] + pay[-1] + 8), cp.uint8)
-    _copy_spans(buf, aligned, starts + _BGZF_HEADER, aligned_off, pay)
-    out_off = np.zeros(isize.size, np.int64)
-    out_off[1:] = np.cumsum(isize)[:-1]
-    text = cp.empty(int(isize.sum()), cp.uint8)
-    stream = cp.cuda.get_current_stream()
-    if _nvcomp_major(nvcomp) >= 6:
-        srcs = nvcomp.as_arrays(aligned, aligned_off.tolist(), pay.tolist(), stream.ptr)
-        outs = nvcomp.as_arrays(text, out_off.tolist(), isize.tolist(), stream.ptr)
-        try:
-            codec.decode(srcs, out=outs)
-        except (ValueError, RuntimeError) as e:
-            raise _corrupt_block_error(e) from None
-        _check_inflated_sizes(np.asarray(outs.buffer_sizes, np.int64), isize)
-        return text
-    # QUIRK(nvCOMP 5 / cuDF 26.02-26.10): decode allocates new output buffers that must be gathered by pointer.
-    base = aligned.data.ptr
-    views = [_DeviceSpan(base + o, p) for o, p in zip(aligned_off.tolist(), pay.tolist())]
-    try:
-        outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
-        ifaces = [o.__cuda_array_interface__ for o in outs]
-    except (ValueError, RuntimeError) as e:
-        raise _corrupt_block_error(e) from None
-    del views
-    _check_inflated_sizes(np.fromiter((i["shape"][0] for i in ifaces), np.int64, len(ifaces)), isize)
-    ptrs = cp.asarray(np.fromiter((i["data"][0] for i in ifaces), np.uint64, len(ifaces)))
-    n = len(ifaces)
-    _kernel("copy_from_ptrs")(
-        ((n * 32 + 255) // 256,), (256,), (ptrs, text, cp.asarray(out_off), cp.asarray(isize), np.int64(n))
+    return _inflate_raw_deflate(
+        buf,
+        starts + _BGZF_HEADER,
+        bsize - _BGZF_HEADER - _BGZF_TRAILER,
+        isize,
+        codec,
+        nvcomp,
+        check_sizes=lambda got: _check_inflated_sizes(got, isize),
+        on_decode_error=_corrupt_block_error,
     )
-    # QUIRK(nvCOMP 5): sync before releasing nvCOMP's own output buffers while copy_from_ptrs reads them.
-    stream.synchronize()
-    return text
 
 
 class _DeviceSpan:
@@ -584,7 +620,6 @@ def _make_parquet_gpu(
 
     barcode_prefix = _fill(barcode_prefix, _stem(input_path))
     logger.info(f"Converting {input_path.name} to Parquet on the GPU ({kind})")
-    # QUIRK(RMM / CuPy): skip RMM async pool here because freed memory sits alongside CuPy's pool and doubles peak VRAM.
     try:
         _convert(input_path, output_path, kind, separator, barcode_prefix, row_group_size, skip_invalid, chunk_bytes)
     finally:

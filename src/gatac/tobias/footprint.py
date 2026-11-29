@@ -186,7 +186,6 @@ def _load_cuts(
     chroms = list(chrom_sizes)
     n_chroms = len(chroms)
     group_of = cp.asarray(np.array(list(barcode_groups.values()), np.int32))
-    # QUIRK(Polars): allocator retains ~4x table memory after frames are freed; keep pieces as host views.
     pieces: dict[tuple[int, int], list] = {}
     for b in FragmentFile(parquet_path).iter_batches(
         ["chrom", "start", "end"],
@@ -501,9 +500,7 @@ def _correct_chrom(
     for strand, pos in zip(("forward", "reverse"), cuts_fr):
         rid, p = _region_members(pos, ext[:, 0], ext[:, 1] - 1)
         idx = cp.asarray(lay.offs_h[rid] + (p - ext[rid, 0]))
-        # QUIRK(CuPy 14.0.1): unweighted cp.bincount hits CUB histogram illegal memory access on large outputs.
-        unc = cp.zeros(lay.n, dtype=cp.float64)
-        cp.add.at(unc, idx, 1.0)
+        unc = bincount(idx, minlength=lay.n).astype(cp.float64)
 
         if bias_override is not None:
             bias = cp.asarray(bias_override[strand], dtype=cp.float64)

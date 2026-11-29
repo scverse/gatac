@@ -16,18 +16,10 @@ from collections.abc import Mapping
 _TMP_PREFIX = "__gatac_tmp_"
 
 
-def _write_elem():
-    try:
-        from anndata.io import write_elem
-    except ImportError:
-        # QUIRK(anndata < 0.11): write_elem lived in anndata.experimental.
-        from anndata.experimental import write_elem
-    return write_elem
-
-
 def _write_keys(h5, groups: Mapping[str, Mapping]) -> None:
     """Write ``groups[g][key]`` as ``h5[g][key]``: each under a temporary name first, then all moved into place."""
-    write_elem = _write_elem()
+    from anndata.io import write_elem
+
     written = []
     try:
         for name, items in groups.items():

@@ -23,13 +23,11 @@ def show_progress() -> bool:
     return getattr(shell, "kernel", None) is not None
 
 
-def tqdm(*args, disable: bool = False, **kwargs):
+def tqdm(iterable=None, *, disable: bool = False, **kwargs):
     """:class:`tqdm.auto.tqdm`, disabled unless :func:`show_progress`."""
     from tqdm.auto import tqdm as _tqdm
 
-    # QUIRK(mypy): pass via kwargs because mypy matches keywords after *args against positional parameters.
-    kwargs["disable"] = disable or not show_progress()
-    return _tqdm(*args, **kwargs)
+    return _tqdm(iterable, disable=disable or not show_progress(), **kwargs)
 
 
 def trange(*args, **kwargs):

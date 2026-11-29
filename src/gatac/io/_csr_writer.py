@@ -458,8 +458,6 @@ class CSRWriter:
 
     def _encoder(self):
         if self._codec is None:
-            # QUIRK(cuDF / nvCOMP): import cudf before nvidia.nvcomp so cuDF loads its pinned libnvcomp first.
-            import cudf  # noqa: F401
             import cupy as cp
 
             from .gpu_convert import _nvcomp
