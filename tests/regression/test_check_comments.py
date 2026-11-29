@@ -274,3 +274,23 @@ def test_repo_src_passes_and_resolves_all_kernels():
         rel_path = cc._to_rel_path(path, cc.REPO_ROOT)
         violations = cc.check_source(path.read_text(encoding="utf-8"), rel_path)
         assert violations == [], rel_path
+
+
+@pytest.mark.parametrize(
+    ("path", "selected"),
+    [
+        ("src/gatac/pp/filter.py", True),
+        ("src/gatac/__init__.py", True),
+        ("ci/check_comments.py", True),
+        ("src/gatac/tobias/_minpack_relu.cu", False),
+        ("tests/regression/test_gpu.py", False),
+    ],
+)
+def test_hook_runs_on_changed_source_files(path, selected):
+    import re
+
+    config = (_REPO_ROOT / ".pre-commit-config.yaml").read_text()
+    hook = config.split("id: check-comments", 1)[1].split("- id:", 1)[0]
+    files = re.search(r"^\s*files:\s*(\S+)\s*$", hook, re.MULTILINE)
+    assert files is not None
+    assert bool(re.search(files.group(1), path)) is selected
