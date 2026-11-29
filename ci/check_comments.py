@@ -47,8 +47,10 @@ _EXEMPT_CU_SOURCES: dict[str, frozenset[str]] = {
 }
 
 _HINT = (
-    "Hint: in src/gatac/, only bare directives (# noqa[: CODES], # type: ignore[codes], "
-    "# pragma: no cover) and # QUIRK(<source>): <reason> are allowed (see docs/contributing.md)."
+    "Hint: delete narration/banners; in src/gatac/, only bare directives "
+    "(# noqa[: CODES], # type: ignore[codes], # pragma: no cover) and "
+    "# QUIRK(<external source>): <reason> (external library/GPU/OS bugs or upstream parity only — "
+    "do not re-tag narration or move it into docstrings) are allowed. See AGENTS.md."
 )
 
 
