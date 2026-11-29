@@ -83,10 +83,8 @@ FILE_SCHEMA = pa.schema(
         ("bc_n_total", pa.uint32()),
     ]
 )
-# The fragment columns of FILE_SCHEMA
 ID_SCHEMA = pa.schema(list(FILE_SCHEMA)[:5])
 
-# Stored column behind each logical fragment column
 _STORED_NAME = {"chrom": "chrom_id", "barcode": "barcode_id"}
 
 
@@ -249,9 +247,6 @@ class FragmentFile:
             out.insert(0, "barcode_id", pd.Series([], dtype=np.int64))
             return out
 
-        # One bin per barcode id, summed over the batches on the GPU. Weighted
-        # sums are float64, exact for any read count below 2**53. 16 row
-        # groups per batch keep the GPU memory near 1 GB on any library.
         names = list(chroms) if chroms is not None else list(self.chroms)
         columns = ["barcode", "count"] + (["chrom"] if mito_chroms is not None else [])
         n = self.n_barcodes
@@ -370,8 +365,6 @@ class FragmentFile:
             cell_lut = cp.full(self.n_barcodes, -1, dtype=cp.int32)
             cell_lut[cp.asarray(ids[found])] = cp.asarray(positions[found], dtype=cp.int32)
 
-        # Each batch is built in a function so its intermediates are freed
-        # before the next read, not held by the suspended generator.
         def batch(rgs):
             df = cudf.read_parquet(self.path, columns=read_cols, row_groups=rgs)
             keep = None
@@ -418,7 +411,6 @@ class FragmentFile:
         with cudf.option_context("io.parquet.low_memory", low_memory):
             df = cudf.read_parquet(self.path, columns=self._stored_columns(columns))
         out = {}
-        # end first: it is built from start, which is then popped
         for c in sorted(columns, key=lambda c: c != "end"):
             if c == "chrom":
                 out[c] = _categorical_from_ids(df.pop("chrom_id").values, np.asarray(self.chroms, dtype=object))
@@ -533,8 +525,6 @@ class FragmentFile:
         if output_path.exists() and not overwrite:
             raise FileExistsError(f"{output_path} exists; pass another output path or overwrite=True")
         options = pa_csv.WriteOptions(include_header=False, delimiter="\t", quoting_style="none")
-        # Write next to the target and rename on success: an existing file is
-        # only replaced by a complete one
         tmp_path = output_path.with_name(output_path.name + ".tmp")
         try:
             out = _BgzfWriter(tmp_path, compresslevel) if output_path.suffix == ".gz" else open(tmp_path, "wb")
@@ -578,7 +568,6 @@ def read_fragments_parquet(
 
     df = FragmentFile(input_path).read_categorical(columns, low_memory=low_memory)
 
-    # Ensure dtypes match our expectation to save memory
     for col, dtype in FRAGMENT_DTYPES.items():
         if col in df.columns and df[col].dtype != dtype:
             df[col] = df[col].astype(dtype)
@@ -586,8 +575,6 @@ def read_fragments_parquet(
     return df
 
 
-# Uncompressed bytes per BGZF block, as in htslib: the compressed block must
-# fit the 16-bit BSIZE field even when the data does not compress.
 _BGZF_BLOCK = 0xFF00
 _BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 
@@ -604,7 +591,6 @@ class _BgzfWriter:
     def _block(self, data) -> bytes:
         c = zlib.compressobj(self._level, zlib.DEFLATED, -15)
         cdata = c.compress(data) + c.flush()
-        # gzip header with the BGZF extra field: "BC", BSIZE = block size - 1
         header = struct.pack("<4BI2BH2BHH", 0x1F, 0x8B, 8, 4, 0, 0, 0xFF, 6, ord("B"), ord("C"), 2, len(cdata) + 25)
         return header + cdata + struct.pack("<II", zlib.crc32(data), len(data))
 
@@ -630,7 +616,6 @@ class _BgzfWriter:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        # No EOF marker after an error, so the file reads as truncated
         self.close(complete=exc_type is None)
 
 
@@ -652,8 +637,7 @@ def _categorical_from_ids(ids: cp.ndarray, names: np.ndarray) -> cudf.Series:
     The categories are the observed names, sorted, as
     ``astype('category')`` on the strings gives.
     """
-    # Mark the ids in use; unweighted cp.bincount would take CuPy 14's CUB
-    # histogram, which crashes above ~5M bins (raw barcode counts can reach that)
+    # QUIRK(CuPy 14.0.1): unweighted cp.bincount hits CUB histogram crash above ~5M bins.
     seen = cp.zeros(len(names), dtype=cp.bool_)
     seen[ids] = True
     present = cp.flatnonzero(seen).get()
@@ -663,11 +647,6 @@ def _categorical_from_ids(ids: cp.ndarray, names: np.ndarray) -> cudf.Series:
     remap[present[order]] = np.arange(len(order), dtype=np.int32)
     codes = cp.asarray(remap)[ids]
     return cudf.Series(cudf.CategoricalIndex.from_codes(codes, categories=list(observed[order]), ordered=False))
-
-
-# =============================================================================
-# Writer
-# =============================================================================
 
 
 def write_fragments(
@@ -707,7 +686,6 @@ def write_fragments(
     Path
     """
     output_path = Path(output_path)
-    # Write next to the target and rename on success: no partial file on error
     tmp_path = output_path.with_name(output_path.name + ".tmp")
     try:
         _write_fragments(batches, tmp_path, chroms, row_group_size, barcode_stats, barcode_prefix)
@@ -744,16 +722,8 @@ def _write_fragments(batches, output_path, chroms, row_group_size, barcode_stats
             "bc_n_unique": "DELTA_BINARY_PACKED",
             "bc_n_total": "DELTA_BINARY_PACKED",
         },
-        # _GpuWriter writes the same layout.
-        # Data page v1: cuDF's chunked (low_memory) reader fails on v2 data pages.
-        # bc_name is not DELTA_BYTE_ARRAY: with the page index, cuDF (26.02)
-        # reads those strings back as NUL bytes.
-        # Byte-stream split stores byte k of every value together: the high
-        # bytes of barcode ids (by decreasing frequency), lengths and counts
-        # are almost always 0 and ZSTD all but removes them, which brings
-        # these columns close to their entropy where dictionary encoding
-        # does not. cuDF (26.02) fails to decode it on uint16, so length and
-        # count are uint32. DuckDB reads it from 2.0.
+        # QUIRK(cuDF 26.02): low_memory fails on Parquet v2 data pages, DELTA_BYTE_ARRAY reads
+        # bc_name back as NUL bytes with page index, and BYTE_STREAM_SPLIT fails on uint16 (forcing uint32).
         compression="zstd",
         write_page_index=True,
         dictionary_pagesize_limit=64 << 20,
@@ -788,7 +758,6 @@ def _write_fragments(batches, output_path, chroms, row_group_size, barcode_stats
             n += k
 
     with writer:
-        # The next row group is read and encoded while this one is compressed
         for table in _prefetch(row_groups()):
             writer.write_table(table, row_group_size=row_group_size)
         if n < n_bc:
@@ -909,7 +878,6 @@ class _GpuWriter:
         if self.n_buffered:
             self._flush(final=True)
         if self.writer is None:
-            # No fragment: the CPU writer writes the empty file
             _write_fragments(
                 lambda: iter([]), self.path, self.chroms, self.row_group_size, _empty_counts(False), self.barcode_prefix
             )
@@ -921,7 +889,6 @@ class _GpuWriter:
 
     def _flush(self, final: bool) -> None:
         joined = cudf.concat(self.buffer, ignore_index=True)
-        # Whole row groups only, until the last write
         cut = len(joined) if final else len(joined) // self.row_group_size * self.row_group_size
         rest = joined.iloc[cut:]
         self.buffer, self.n_buffered = ([rest], len(rest)) if len(rest) else ([], 0)
@@ -931,7 +898,6 @@ class _GpuWriter:
         import pylibcudf as plc
         from cudf.core.column import column_empty
 
-        # The barcode table goes in the leading rows, null after its end
         k = len(df)
         lo, hi = min(self.n, self.n_bc), min(self.n + k, self.n_bc)
         for name, values in (("bc_name", self.names), ("bc_n_unique", self.n_unique), ("bc_n_total", self.n_total)):
@@ -960,7 +926,7 @@ class _GpuWriter:
         metadata = plc.io.types.TableInputMetadata(table)
         for i, name in enumerate(FILE_SCHEMA.names):
             metadata.column_metadata[i].set_name(name).set_encoding(encodings[name])
-        # Data page v1 (cuDF's default), and the page index through column statistics
+        # QUIRK(cuDF 26.02): match write_fragments layout (data page v1, uint32 length/count, no DELTA_BYTE_ARRAY).
         return (
             plc.io.parquet.ChunkedParquetWriterOptions.builder(plc.io.SinkInfo([str(self.path)]))
             .metadata(metadata)

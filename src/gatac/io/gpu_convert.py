@@ -45,11 +45,9 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# BGZF header bytes that never vary (MTIME, XFL and OS, bytes 4-9, may):
-# gzip magic, CM=deflate, FLG=FEXTRA, XLEN=6, subfield 'BC' of length 2
 _BGZF_FIXED = ((0, 0x1F), (1, 0x8B), (2, 8), (3, 4), (10, 6), (11, 0), (12, 0x42), (13, 0x43), (14, 2), (15, 0))
 _BGZF_HEADER, _BGZF_TRAILER = 18, 8
-_BGZF_MAX_ISIZE = 1 << 16  # a block holds at most 64 KiB of text
+_BGZF_MAX_ISIZE = 1 << 16
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 _KERNELS = r"""
@@ -59,7 +57,6 @@ extern "C" __global__ void copy_spans(const unsigned char* __restrict__ src,
                                       const long long* __restrict__ dst_off,
                                       const long long* __restrict__ size,
                                       long long n) {
-    // one warp per span: dst[dst_off[i] : +size[i]] = src[src_off[i] : +size[i]]
     long long w = (blockIdx.x * (long long)blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (w >= n) return;
@@ -73,7 +70,6 @@ extern "C" __global__ void copy_from_ptrs(const unsigned long long* __restrict__
                                           const long long* __restrict__ dst_off,
                                           const long long* __restrict__ size,
                                           long long n) {
-    // one warp per buffer: dst[dst_off[i] : +size[i]] = *src[i]
     long long w = (blockIdx.x * (long long)blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (w >= n) return;
@@ -84,7 +80,6 @@ extern "C" __global__ void copy_from_ptrs(const unsigned long long* __restrict__
 
 __device__ long long parse_uint(const unsigned char* t, long long a, long long b,
                                 unsigned long long maxval) {
-    // -2: empty field, -1: not a non-negative integer within maxval
     if (a == b) return -2;
     unsigned long long v = 0;
     for (long long p = a; p < b; ++p) {
@@ -96,8 +91,6 @@ __device__ long long parse_uint(const unsigned char* t, long long a, long long b
     return (long long)v;
 }
 
-// status: 0 fragment, 1 comment or blank line, 2 not 5 fields of the right
-// types, 3 empty chrom/start/end/barcode, 4 fragment with an empty count
 extern "C" __global__ void parse_lines(const unsigned char* __restrict__ t,
                                        const long long* __restrict__ ls,
                                        const long long* __restrict__ le,
@@ -160,8 +153,7 @@ def _copy_spans(src, dst, src_off, dst_off, size) -> None:
 
 
 def _nvcomp():
-    # Some environments ship a regular ``nvidia/__init__.py`` that hides other
-    # ``nvidia.*`` installs on sys.path: extend the package path if so
+    # QUIRK(nvidia namespace pkg): some environments ship a non-namespace nvidia/__init__.py hiding sibling installs.
     import sys
 
     import nvidia
@@ -183,7 +175,7 @@ def _gpu_available() -> bool:
 
         _nvcomp()
         return True
-    except Exception:  # noqa: BLE001 - any failure to load nvCOMP means no GPU route
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -209,11 +201,6 @@ def _cpu_reason(kind: str) -> str | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# 1. Decompression: text chunks on the GPU
-# ---------------------------------------------------------------------------
-
-
 def _bgzf_blocks(buf, eof: bool):
     """Find the complete BGZF blocks in ``buf``, a cupy uint8 array starting at a block.
 
@@ -236,7 +223,6 @@ def _bgzf_blocks(buf, eof: bool):
         raise ValueError("Not a BGZF block where one was expected: the file is corrupt or truncated")
     nxt = cand + bsize
     if cand.size > 1 and not np.array_equal(nxt[:-1], cand[1:]):
-        # A header signature inside compressed data: follow the chain instead
         size_at = dict(zip(cand.tolist(), bsize.tolist()))
         keep, p = [], 0
         while p in size_at:
@@ -251,7 +237,7 @@ def _bgzf_blocks(buf, eof: bool):
         if eof and n:
             raise ValueError("Truncated BGZF file: its last block is incomplete")
         return (np.empty(0, np.int64),) * 3 + (0,)
-    tail = cand + bsize - 4  # ISIZE, little-endian uint32, ends each block
+    tail = cand + bsize - 4
     idx = cp.asarray(tail[:, None] + np.arange(4))
     isize = (buf[idx].astype(cp.int64) << cp.asarray([0, 8, 16, 24])).sum(axis=1).get()
     return cand, bsize, isize, int(cand[-1] + bsize[-1])
@@ -263,14 +249,14 @@ def _inflate_blocks(buf, starts, bsize, isize, codec, nvcomp):
 
     if (bsize < _BGZF_HEADER + _BGZF_TRAILER).any() or (isize > _BGZF_MAX_ISIZE).any():
         raise _corrupt_block_error()
-    empty = isize == 0  # the EOF marker, or a block whose trailer is corrupt
+    empty = isize == 0
     for s, b in zip(starts[empty].tolist(), bsize[empty].tolist()):
         _check_empty_block(buf[s + _BGZF_HEADER : s + b - _BGZF_TRAILER].get().tobytes())
     starts, bsize, isize = starts[~empty], bsize[~empty], isize[~empty]
     if starts.size == 0:
         return cp.empty(0, cp.uint8)
     pay = bsize - _BGZF_HEADER - _BGZF_TRAILER
-    # nvCOMP wants each compressed input 4-byte aligned: repack the payloads
+    # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
     aligned_off = np.zeros(pay.size, np.int64)
     aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
     aligned = cp.empty(int(aligned_off[-1] + pay[-1] + 8), cp.uint8)
@@ -280,23 +266,21 @@ def _inflate_blocks(buf, starts, bsize, isize, codec, nvcomp):
     text = cp.empty(int(isize.sum()), cp.uint8)
     stream = cp.cuda.get_current_stream()
     if _nvcomp_major(nvcomp) >= 6:
-        # nvCOMP 6: batches carved from one buffer, decoded in place
         srcs = nvcomp.as_arrays(aligned, aligned_off.tolist(), pay.tolist(), stream.ptr)
         outs = nvcomp.as_arrays(text, out_off.tolist(), isize.tolist(), stream.ptr)
         try:
             codec.decode(srcs, out=outs)
-        except (ValueError, RuntimeError) as e:  # a block inflates past its trailer's size
+        except (ValueError, RuntimeError) as e:
             raise _corrupt_block_error(e) from None
         _check_inflated_sizes(np.asarray(outs.buffer_sizes, np.int64), isize)
         return text
-    # nvCOMP 5 (what cuDF 26.02-26.10 pin): a list of buffers in, new
-    # buffers out, gathered into the text by pointer
+    # QUIRK(nvCOMP 5 / cuDF 26.02-26.10): decode allocates new output buffers that must be gathered by pointer.
     base = aligned.data.ptr
     views = [_DeviceSpan(base + o, p) for o, p in zip(aligned_off.tolist(), pay.tolist())]
     try:
         outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
         ifaces = [o.__cuda_array_interface__ for o in outs]
-    except (ValueError, RuntimeError) as e:  # a block that does not inflate has no buffer
+    except (ValueError, RuntimeError) as e:
         raise _corrupt_block_error(e) from None
     del views
     _check_inflated_sizes(np.fromiter((i["shape"][0] for i in ifaces), np.int64, len(ifaces)), isize)
@@ -305,7 +289,8 @@ def _inflate_blocks(buf, starts, bsize, isize, codec, nvcomp):
     _kernel("copy_from_ptrs")(
         ((n * 32 + 255) // 256,), (256,), (ptrs, text, cp.asarray(out_off), cp.asarray(isize), np.int64(n))
     )
-    stream.synchronize()  # before the decoded buffers are freed
+    # QUIRK(nvCOMP 5): sync before releasing nvCOMP's own output buffers while copy_from_ptrs reads them.
+    stream.synchronize()
     return text
 
 
@@ -365,8 +350,8 @@ def _text_chunks(path: Path, kind: str, chunk_bytes: int) -> Iterator:
         codec = nvcomp.Codec(
             algorithm="Deflate", bitstream_kind=nvcomp.BitstreamKind.RAW, cuda_stream=cp.cuda.get_current_stream().ptr
         )
-    carry = np.empty(0, np.uint8)  # compressed bytes of the incomplete last block
-    tail = cp.empty(0, cp.uint8)  # text of the incomplete last line
+    carry = np.empty(0, np.uint8)
+    tail = cp.empty(0, cp.uint8)
     with open(path, "rb") as fh:
         while True:
             raw = fh.read(chunk_bytes)
@@ -383,7 +368,7 @@ def _text_chunks(path: Path, kind: str, chunk_bytes: int) -> Iterator:
             if tail.size:
                 text = cp.concatenate([tail, text])
             if eof:
-                if carry.size:  # before the text, whose last line is cut
+                if carry.size:
                     raise ValueError("Truncated BGZF file: its last block is incomplete")
                 if text.size and int(text[-1]) != 10:
                     text = cp.concatenate([text, cp.asarray([10], cp.uint8)])
@@ -397,11 +382,6 @@ def _text_chunks(path: Path, kind: str, chunk_bytes: int) -> Iterator:
             cut = int(nl[-1]) + 1
             tail = text[cut:].copy()
             yield text[:cut]
-
-
-# ---------------------------------------------------------------------------
-# 2. Parsing
-# ---------------------------------------------------------------------------
 
 
 def _strings(text, off, length):
@@ -527,11 +507,6 @@ def _fragment_chunks(path: Path, kind: str, sep: str, skip_invalid: bool, chunk_
             yield cols
 
 
-# ---------------------------------------------------------------------------
-# 3. Conversion
-# ---------------------------------------------------------------------------
-
-
 def _ids(names, index):
     """Position of each of ``names`` (cuDF strings) in ``index``, which holds them all."""
     codes, uniques = names.factorize()
@@ -605,14 +580,11 @@ def _make_parquet_gpu(
     if reason:
         logger.info(f"{input_path.name}: {reason}; converting it with DuckDB on the CPU")
         return _make_parquet_duckdb(input_path, output_path, separator, barcode_prefix, row_group_size, skip_invalid)
-    from gatac.pp._utils import cleanup_gpu_memory  # after the fallback: imports RAPIDS
+    from gatac.pp._utils import cleanup_gpu_memory
 
     barcode_prefix = _fill(barcode_prefix, _stem(input_path))
     logger.info(f"Converting {input_path.name} to Parquet on the GPU ({kind})")
-    # No RMM async pool here (unlike compute_metrics / filter_fragments): it
-    # keeps freed memory next to CuPy's own pool, which doubles the peak GPU
-    # memory of a conversion, for little speed, and runs out of memory when
-    # several conversions share the GPU.
+    # QUIRK(RMM / CuPy): skip RMM async pool here because freed memory sits alongside CuPy's pool and doubles peak VRAM.
     try:
         _convert(input_path, output_path, kind, separator, barcode_prefix, row_group_size, skip_invalid, chunk_bytes)
     finally:
@@ -629,7 +601,6 @@ def _convert(input_path, output_path, kind, separator, barcode_prefix, row_group
 
     from .fragments import _GpuWriter, _sort_barcode_stats
 
-    # Pass 1: chromosomes in order of first appearance, fragments per barcode
     chroms: list[str] = []
     partial, n_partial = [], 0
     tally = {"rejected": 0, "missing": 0}
@@ -646,7 +617,7 @@ def _convert(input_path, output_path, kind, separator, barcode_prefix, row_group
         g = df.groupby("barcode", sort=False)
         partial.append(cudf.DataFrame({"n_unique": g.size(), "n_total": g["count"].sum()}))
         n_partial += 1
-        if n_partial >= 16:  # bound the GPU memory of the partial counts
+        if n_partial >= 16:
             partial, n_partial = [cudf.concat(partial).groupby(level=0, sort=False).sum()], 1
         del cols, df, g
     if tally["rejected"] or tally["missing"]:
@@ -666,7 +637,6 @@ def _convert(input_path, output_path, kind, separator, barcode_prefix, row_group
     stats = _sort_barcode_stats(stats.astype({"n_unique": np.int64, "n_total": np.int64}))
     del partial
 
-    # Pass 2: ids, lengths, and the rows to the writer
     chrom_index = cudf.Index(cudf.Series(chroms, dtype="str"))
     bc_index = cudf.Index(cudf.Series(stats["barcode"].to_numpy(dtype=object), dtype="str"))
     tmp_path = output_path.with_name(output_path.name + ".tmp")

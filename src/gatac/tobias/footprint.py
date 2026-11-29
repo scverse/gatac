@@ -54,26 +54,20 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["footprint", "FootprintTracks", "TrackLayout"]
 
-K_FLANK = 12  # ATACorrect --k_flank
+K_FLANK = 12
 L_KMER = 2 * K_FLANK + 1
-BG_SHIFT = 100  # --bg_shift
-WINDOW = 100  # --window
-EXTEND = 100  # --extend (ATACorrect and ScoreBigwig)
-SPLIT = 50_000  # RegionList.apply_method(OneRegion.split_region, 50000)
+BG_SHIFT = 100
+WINDOW = 100
+EXTEND = 100
+SPLIT = 50_000
 FP_FLANK_MIN, FP_FLANK_MAX = 10, 30
 FP_MIN, FP_MAX = 20, 50
 TRACKS = ("uncorrected", "bias", "expected", "corrected")
 
-# TOBIAS nucleotide code: A T C G N -> 0 1 2 3 4; complement swaps 0<->1, 2<->3
 _LUT = np.full(256, 4, dtype=np.uint8)
 for _ch, _v in zip(b"ATCGatcg", [0, 1, 2, 3, 0, 1, 2, 3]):
     _LUT[_ch] = _v
 _COMP = np.array([1, 0, 3, 2, 4], dtype=np.uint8)
-
-
-# =============================================================================
-# Region bookkeeping (host side, cheap)
-# =============================================================================
 
 
 def _merge(iv: np.ndarray, tobias_compat: bool = True) -> np.ndarray:
@@ -175,11 +169,6 @@ def _count_in(pos: np.ndarray, iv: np.ndarray) -> int:
     return int((np.searchsorted(pos, iv[:, 1]) - np.searchsorted(pos, iv[:, 0])).sum())
 
 
-# =============================================================================
-# Cut sites
-# =============================================================================
-
-
 def _load_cuts(
     parquet_path,
     barcode_groups: dict[str, int],
@@ -197,9 +186,7 @@ def _load_cuts(
     chroms = list(chrom_sizes)
     n_chroms = len(chroms)
     group_of = cp.asarray(np.array(list(barcode_groups.values()), np.int32))
-    # Each batch is split on the device by (group, chromosome) and only start and end come to the
-    # host, as views per part. No polars here: its allocator kept ~4x the table resident after
-    # the frames were freed.
+    # QUIRK(Polars): allocator retains ~4x table memory after frames are freed; keep pieces as host views.
     pieces: dict[tuple[int, int], list] = {}
     for b in FragmentFile(parquet_path).iter_batches(
         ["chrom", "start", "end"],
@@ -225,8 +212,6 @@ def _load_cuts(
         e = np.concatenate([y for _, y in parts])
         del parts
         if deduplicate:
-            # one copy of each (start, end) of the group on this chromosome, by a sort of the
-            # packed uint64 keys (a hash-based unique took ~10x the table's memory)
             key = np.unique((s.astype(np.uint64) << np.uint64(32)) | e.astype(np.uint64))
             s, e = (key >> np.uint64(32)).astype(np.int64), (key & np.uint64(0xFFFFFFFF)).astype(np.int64)
             del key
@@ -242,11 +227,6 @@ def _load_cuts(
         for c in chrom_sizes:
             cuts[g].setdefault(c, (empty, empty))
     return cuts
-
-
-# =============================================================================
-# Bias model: DWM counts and scores as GEMMs
-# =============================================================================
 
 
 def _kmers(seq_d: cp.ndarray, centers: cp.ndarray, reverse: bool) -> cp.ndarray:
@@ -297,11 +277,10 @@ def _bias_counts(cuts_fr, regions: dict, seq_d: cp.ndarray, length: int, read_le
         if read_length is None:
             lo, hi = iv[:, 0], iv[:, 1]
         else:
-            if strand == "forward":  # alignment [p-4, p-4+RL) overlaps [s, e)
+            if strand == "forward":
                 lo, hi = iv[:, 0] + 4 - read_length + 1, iv[:, 1] + 4
-            else:  # alignment [p+5-RL, p+5) overlaps [s, e)
+            else:
                 lo, hi = iv[:, 0] - 5 + 1, iv[:, 1] + read_length - 5
-            # cutsite (1-based) > ext_start and < ext_end
             lo, hi = np.maximum(lo, ext_s), np.minimum(hi, ext_e - 1)
         rid, p = _region_members(pos, lo, hi)
         if len(p) == 0:
@@ -314,7 +293,6 @@ def _bias_counts(cuts_fr, regions: dict, seq_d: cp.ndarray, length: int, read_le
         w = np.minimum(n, 10).astype(np.float64)
         shift = -BG_SHIFT if strand == "forward" else BG_SHIFT
         for target, centers in ((counts, u), (bg, u + shift)):
-            # get_kmer bounds: cutsite > seq_start + k + 1 and cutsite <= seq_end - k (1-based)
             valid = (centers + 1 > ext_s[ridx] + K_FLANK + 1) & (centers + 1 <= ext_e[ridx] - K_FLANK)
             km = _kmers(seq_d, cp.asarray(centers[valid]), strand == "reverse")
             target[strand] += _dwm_counts(km, cp.asarray(w[valid]))
@@ -346,9 +324,8 @@ def _prepare_dwm(counts: np.ndarray, bg_counts: np.ndarray) -> dict[str, np.ndar
 
 
 def _score_tables(pwm_log: np.ndarray, dwm_log: np.ndarray):
-    # T[(m, Sm), (n, a)] = DWM[Sm, a, m, n] - PWM[a, n] for m != n, else 0
-    T = dwm_log[:, :4, :, :] - pwm_log[None, :4, None, :]  # (Sm, a, m, n)
-    T = T.transpose(2, 0, 3, 1).copy()  # (m, Sm, n, a)
+    T = dwm_log[:, :4, :, :] - pwm_log[None, :4, None, :]
+    T = T.transpose(2, 0, 3, 1).copy()
     for m in range(L_KMER):
         T[m, :, m, :] = 0.0
     return cp.asarray(T.reshape(L_KMER * 5, L_KMER * 4)), cp.asarray(pwm_log[:4, :].T.copy())
@@ -368,17 +345,12 @@ def _dwm_score_kmers(kmers: cp.ndarray, model: dict, chunk: int = 1_000_000) -> 
         k3 = cp.minimum(kk, 3)
         tot = []
         for T, P in tabs:
-            R = (X @ T).reshape(len(kk), L_KMER, 4)  # Σ_{m≠n} DWM - PWM, per (n, a)
+            R = (X @ T).reshape(len(kk), L_KMER, 4)
             Cn = cp.exp2(R + P[None]).sum(axis=2)
             cond = cp.take_along_axis(R, k3[:, :, None], axis=2)[:, :, 0]
             tot.append((cond + P[ar, k3] - cp.log2(Cn)).sum(axis=1))
         out[i : i + chunk] = tot[0] - tot[1]
     return out
-
-
-# =============================================================================
-# CUDA kernels
-# =============================================================================
 
 
 @functools.cache
@@ -387,7 +359,6 @@ def _relu_kernel():
     return cp.RawModule(code=src, options=("--fmad=false", "-std=c++14")).get_function("relu_windows")
 
 
-# fast_rolling_math(arr, w, "sum"): float32 accumulator, value at i + floor(w/2), NaN elsewhere
 _roll_sum = cp.RawKernel(
     r"""
 extern "C" __global__ void roll_sum(const double* a, const long long* offs, const int* rid,
@@ -407,7 +378,6 @@ extern "C" __global__ void roll_sum(const double* a, const long long* offs, cons
     options=("--fmad=false",),
 )
 
-# tobias_footprint_array, gather form. Stage A: best score per (footprint start, footprint width)
 _fp_stage_a = cp.RawKernel(
     r"""
 extern "C" __global__ void fp_a(const float* a, const long long* offs, const int* rid, const long long n,
@@ -417,10 +387,10 @@ extern "C" __global__ void fp_a(const float* a, const long long* offs, const int
     if (s >= n) return;
     int r = rid[s];
     long long o = offs[r], len = offs[r + 1] - o, ls = s - o;
-    long long imax = len - 2 * flank_max - fp_max;       // i in range(imax)
+    long long imax = len - 2 * flank_max - fp_max;
     int nfp = fp_max - fp_min + 1;
     for (int fpw = fp_min; fpw <= fp_max; fpw++) {
-        float bmax = 0.0f;                                // scores start at 0; only larger values win
+        float bmax = 0.0f;
         for (int fw = flank_min; fw <= flank_max; fw++) {
             long long i = ls - fw;
             if (i < 0 || i >= imax) continue;
@@ -441,7 +411,6 @@ extern "C" __global__ void fp_a(const float* a, const long long* offs, const int
     options=("--fmad=false",),
 )
 
-# Stage B: each position takes the max over footprints covering it
 _fp_stage_b = cp.RawKernel(
     r"""
 extern "C" __global__ void fp_b(const float* best, const long long* offs, const int* rid, const long long n,
@@ -495,11 +464,6 @@ class _DeviceLayout:
         return out
 
 
-# =============================================================================
-# Correction and footprint scores
-# =============================================================================
-
-
 def _correct_chrom(
     out_regions: np.ndarray,
     cuts_fr,
@@ -525,7 +489,6 @@ def _correct_chrom(
     tracks = {k: cp.zeros(lay.n) for k in keep}
     stats = {}
 
-    # windows: zip(range(k, reg_end - w, 10), range(k + w, reg_end, 10)), reg_end = reg_len - k
     reg_end = lay.lens_h - K_FLANK
     n_w = np.maximum(0, -(-(reg_end - WINDOW - K_FLANK) // 10))
     wr = np.repeat(np.arange(len(ext)), n_w)
@@ -536,16 +499,12 @@ def _correct_chrom(
     relu = _relu_kernel()
 
     for strand, pos in zip(("forward", "reverse"), cuts_fr):
-        # uncorrected: cutsite (1-based) in (start, end) of the extended region
         rid, p = _region_members(pos, ext[:, 0], ext[:, 1] - 1)
         idx = cp.asarray(lay.offs_h[rid] + (p - ext[rid, 0]))
-        # cp.add.at, not cp.bincount: CuPy 14.0.1's CUB histogram (bincount's default path without
-        # weights) hits an illegal memory access for large outputs (e.g. 617k cuts into 11.2M
-        # positions on chr1); counts are exact in float64
+        # QUIRK(CuPy 14.0.1): unweighted cp.bincount hits CUB histogram illegal memory access on large outputs.
         unc = cp.zeros(lay.n, dtype=cp.float64)
         cp.add.at(unc, idx, 1.0)
 
-        # DWM bias score at every position whose 25-mer lies inside the region and has no N
         if bias_override is not None:
             bias = cp.asarray(bias_override[strand], dtype=cp.float64)
         else:
@@ -557,8 +516,7 @@ def _correct_chrom(
             bias[vi[noN]] = _dwm_score_kmers(km[noN], model[strand])
             del km, vi, valid, noN
 
-        # per-window relu fit (batched MINPACK) -> normalised predictions, averaged over the
-        # 10 overlapping windows (TOBIAS's nan assignment is a no-op, so it is a mean with zeros)
+        # QUIRK(TOBIAS): nan assignment in ATACorrect is a no-op, so overlapping windows average with zeros.
         pred = cp.empty((n_win, WINDOW))
         popt = cp.empty((n_win, 2))
         status = cp.empty(n_win, dtype=cp.int32)
@@ -639,11 +597,6 @@ def _footprints_chrom(regions: np.ndarray, dense_signal: cp.ndarray) -> cp.ndarr
     del best
     inner = (lay.local >= FP_FLANK_MAX) & (lay.local < lay.lens[lay.rid] - FP_FLANK_MAX)
     return out[inner]
-
-
-# =============================================================================
-# Public containers
-# =============================================================================
 
 
 @dataclass
@@ -775,11 +728,6 @@ class FootprintTracks:
             vals = self.values[track][group][lay.chrom_slice(c)].astype(np.float64)
             bw.addEntries(c, pos.astype(np.int64), values=vals, span=1)
         bw.close()
-
-
-# =============================================================================
-# Public entry point
-# =============================================================================
 
 
 def _peaks_from_input(peaks, adata) -> pd.DataFrame:
@@ -917,7 +865,6 @@ def footprint(
     regions = {c: _atacorrect_regions(by_chrom[c], sizes[c], tobias_compat) for c in chroms}
     T["load"] = time.perf_counter() - t0
 
-    # ---- pass 1: read counts and DWM k-mer counts, genome-wide per group ----
     t0 = time.perf_counter()
     n_g = len(groups)
     shape = (5, 5, L_KMER, L_KMER)
@@ -944,7 +891,6 @@ def footprint(
     models = [{s: _prepare_dwm(counts[g][s], bgc[g][s]) for s in ("forward", "reverse")} for g in range(n_g)]
     T["bias_model"] = time.perf_counter() - t0
 
-    # ---- pass 2: correction and footprints per chromosome ----
     t0 = time.perf_counter()
     corr_lay = TrackLayout(chroms, {c: regions[c]["output"] for c in chroms})
     fp_lay = TrackLayout(chroms, {c: _score_regions(by_chrom[c], sizes[c], tobias_compat) for c in chroms})
@@ -964,7 +910,7 @@ def footprint(
             for s in st:
                 fit_stats[g] += st[s]
             for k in keep_tracks:
-                tr[k].astype(cp.float32).get(out=values[k][name][sl_c])  # no host temporary
+                tr[k].astype(cp.float32).get(out=values[k][name][sl_c])
             dense = cp.zeros(sizes[c], dtype=cp.float32)
             dense[gpos] = tr["corrected"].astype(cp.float32)
             del tr

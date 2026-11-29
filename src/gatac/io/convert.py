@@ -87,7 +87,6 @@ def _read_sample_sheet(samples) -> tuple[list[str], list[str] | None, list[str] 
     return column("fragments"), column("output"), column("barcode_prefix")
 
 
-# The fields a fragment must have; an empty count is allowed
 _REQUIRED_COLUMNS = ("chrom", "start", "end", "barcode")
 _REQUIRED = " AND ".join(f'"{c}" IS NOT NULL' for c in _REQUIRED_COLUMNS)
 
@@ -237,8 +236,6 @@ def _make_parquet_duckdb(
     barcode_prefix = _fill(barcode_prefix, _stem(input_path))
     logger.info(f"Converting {input_path.name} to Parquet")
 
-    # The five columns and their types are given, so that each line is
-    # checked against them; fragment files have no quoted fields
     read = (
         "read_csv(?, delim=?, header=false, comment='#', quote='', escape='', "
         "auto_detect=false, columns={'chrom': 'VARCHAR', 'start': 'UINTEGER', "
@@ -248,10 +245,6 @@ def _make_parquet_duckdb(
     )
     params = [str(input_path), separator]
 
-    # The TSV is parsed once, by a parallel COPY to a staging Parquet next to
-    # the output; the barcode counts and the writer both read that file. A
-    # streamed DuckDB result is produced on one thread, and counting the
-    # barcodes first would parse the gzip a second time.
     stage = output_path.with_name(output_path.name + ".stage.parquet")
     try:
         with duckdb.connect(config={"threads": threads or default_workers(cap=None)}) as con:
@@ -463,7 +456,6 @@ def make_parquet_batch(
     file_prefixes = [_fill(p, s) for p, s in zip(per_file(file_prefix, "file prefixes"), names)]
     outputs = [_fill(o, s) for o, s in zip(per_file(output_paths, "output paths"), names)]
 
-    # Next to each input unless output_dir is given, as make_parquet does
     targets = [
         Path(o)
         if o
@@ -483,9 +475,6 @@ def make_parquet_batch(
         seen[key] = inp
     for out in targets:
         out.parent.mkdir(parents=True, exist_ok=True)
-    # BGZF and uncompressed files go to the GPU; a gzip file that is not BGZF
-    # (it cannot be split) or a Zstandard file goes to DuckDB, on the CPUs the
-    # GPU workers leave
     if _use_gpu(gpu):
         from .gpu_convert import _cpu_reason, _input_kind, _make_parquet_gpu
 
@@ -510,16 +499,12 @@ def make_parquet_batch(
         )
     )
 
-    # Largest first, so that the largest files do not run alone at the end
     sizes = [os.path.getsize(p) for p in inputs]
     order = sorted(range(len(inputs)), key=lambda i: -sizes[i])
 
     results: dict[int, Path] = {}
 
-    # Spawned, not forked: the parent runs DuckDB and Arrow threads, and a
-    # fork of a multi-threaded process can deadlock in the child (Python
-    # 3.14 no longer forks by default either). Each worker imports gatac once.
-    # The GPU and DuckDB conversions run at the same time, in separate pools.
+    # QUIRK(multiprocessing / DuckDB / Arrow): fork deadlocks in multi-threaded processes; use spawn.
     spawn = mp.get_context("spawn")
     with (
         ProcessPoolExecutor(max_workers=max(1, n_gpu), mp_context=spawn) as gpu_pool,
@@ -540,7 +525,7 @@ def make_parquet_batch(
         }
         for future in as_completed(future_to_idx):
             i = future_to_idx[future]
-            results[i] = future.result()  # propagate worker exceptions
+            results[i] = future.result()
 
     paths = [results[i] for i in range(len(inputs))]
     _warn_shared_barcodes(paths)
@@ -657,7 +642,7 @@ def set_barcode_prefix(
     from ._footer import update_key_value_metadata
 
     path = Path(path)
-    FragmentFile(path)  # a GATAC fragment file
+    FragmentFile(path)
     if output_path is not None:
         output_path = Path(output_path)
         if output_path.resolve() == path.resolve():
