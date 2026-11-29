@@ -25,7 +25,6 @@ from ._bias_matching import sample_bias_matched_indices
 
 logger = logging.getLogger(__name__)
 
-# CuPy memory pools for efficient memory management
 mempool = cp.get_default_memory_pool()
 pinned_mempool = cp.get_default_pinned_memory_pool()
 
@@ -130,11 +129,6 @@ def _resolve_bg_probs(
     return (a / total, c / total, g / total, t / total)
 
 
-# =============================================================================
-# DNA Motif Classes
-# =============================================================================
-
-
 class DNAMotif:
     """
     DNA motif represented as a position weight matrix (PWM).
@@ -199,18 +193,14 @@ class DNAMotif:
         self.name = name
         self.family = family
 
-        # Ensure PWM is 2D with shape (length, 4)
         pwm = np.asarray(pwm, dtype=np.float64)
         if pwm.ndim != 2 or pwm.shape[1] != 4:
             raise ValueError(f"PWM must have shape (length, 4), got {pwm.shape}")
 
-        # Add pseudocount to avoid log(0)
         pwm = np.clip(pwm, 1e-10, 1.0)
-        # Normalize rows to sum to 1
         pwm = pwm / pwm.sum(axis=1, keepdims=True)
         self.pwm = pwm
 
-        # Store raw count matrix for MOODS-compatible pseudocount handling
         if pfm is not None:
             pfm = np.asarray(pfm, dtype=np.float64)
             if pfm.shape != self.pwm.shape:
@@ -267,13 +257,9 @@ class DNAMotif:
 
         if mode == "motifmatchr":
             if self.pfm is not None:
-                # MOODS-compatible log-odds from raw counts with pseudocount.
-                # Formula: prob = (count + ps*bg) / (row_sum + ps)
-                # score  = log2(prob / even) + log2(bg / even)
                 smoothed = self.pfm + pseudocount * bg
                 prob = smoothed / smoothed.sum(axis=1, keepdims=True)
             else:
-                # PPM input (e.g. MEME): pseudocount already baked in
                 prob = self.pwm
 
             even = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
@@ -281,14 +267,11 @@ class DNAMotif:
             adj = np.log2(bg) - np.log2(even)
             return log_odds + adj
         elif mode == "snapatac2":
-            # Zeros were floored at 1e-10 on construction, then divided by a
-            # row sum that can be just under 1; SnapATAC2 sets them to 1e-4
-            # instead (DNAMotif::add_pseudocount)
+            # QUIRK(SnapATAC2): DNAMotif::add_pseudocount floors zeros at 1e-4 instead of 1e-10.
             prob = np.where(self.pwm < 1e-9, 1e-4, self.pwm)
             prob = prob / prob.sum(axis=1, keepdims=True)
             return np.log(prob / bg)
         else:
-            # Original GATAC mode: simple natural log-odds
             return np.log(self.pwm / bg)
 
     def reverse_complement(self) -> DNAMotif:
@@ -300,7 +283,6 @@ class DNAMotif:
         DNAMotif
             New motif with reversed and complemented PWM
         """
-        # Reverse rows and swap A<->T, C<->G columns
         rc_pwm = self.pwm[::-1, ::-1].copy()
         rc_pfm = self.pfm[::-1, ::-1].copy() if self.pfm is not None else None
         return DNAMotif(
@@ -310,11 +292,6 @@ class DNAMotif:
             family=self.family,
             pfm=rc_pfm,
         )
-
-
-# =============================================================================
-# MEME File Parser
-# =============================================================================
 
 
 def read(filename: str | Path, unique: bool = True) -> list[DNAMotif]:
@@ -348,12 +325,10 @@ def read(filename: str | Path, unique: bool = True) -> list[DNAMotif]:
 
     motifs = parse_meme(content)
 
-    # Extract TF name from motif ID (format: TF_NAME+MOTIF_ID+D)
     for motif in motifs:
         motif.name = motif.id.split("+")[0]
 
     if unique:
-        # Keep only motif with highest information content per TF name
         unique_motifs: dict[str | None, DNAMotif] = {}
         for motif in motifs:
             name = motif.name
@@ -387,27 +362,22 @@ def parse_meme(content: str) -> list[DNAMotif]:
     """
     motifs = []
 
-    # Split by MOTIF keyword
     parts = content.split("MOTIF")
 
-    for part in parts[1:]:  # Skip header before first MOTIF
+    for part in parts[1:]:
         lines = part.strip().split("\n")
         if not lines:
             continue
 
-        # First line contains motif ID (and optionally name)
         id_line = lines[0].strip()
         id_parts = id_line.split()
         motif_id = id_parts[0] if id_parts else "unknown"
         motif_name = id_parts[1] if len(id_parts) > 1 else None
 
-        # Find the letter-probability matrix line
         pwm_start = None
         motif_length = None
         for i, line in enumerate(lines):
             if "letter-probability matrix" in line.lower():
-                # Parse w= parameter for motif length
-                # Handle formats like "w=10" or "w= 10"
                 import re
 
                 w_match = re.search(r"w\s*=\s*(\d+)", line)
@@ -419,7 +389,6 @@ def parse_meme(content: str) -> list[DNAMotif]:
         if pwm_start is None:
             continue
 
-        # Parse PWM rows
         pwm_rows = []
         for i in range(pwm_start, len(lines)):
             line = lines[i].strip()
@@ -444,12 +413,6 @@ def parse_meme(content: str) -> list[DNAMotif]:
     return motifs
 
 
-# =============================================================================
-# Sequence Encoding
-# =============================================================================
-
-
-# Nucleotide to integer mapping: A=0, C=1, G=2, T=3, other=-1
 _NUC_TO_INT = np.full(256, -1, dtype=np.int8)
 _NUC_TO_INT[ord("A")] = 0
 _NUC_TO_INT[ord("a")] = 0
@@ -489,7 +452,6 @@ def _encode_sequences_batch(sequences: list[str]) -> tuple[cp.ndarray, cp.ndarra
     max_len = lengths.max()
     n_seqs = len(sequences)
 
-    # Create padded array on CPU
     encoded = np.full((n_seqs, max_len), -1, dtype=np.int8)
     for i, seq in enumerate(sequences):
         encoded[i, : len(seq)] = _encode_sequence(seq)
@@ -511,17 +473,8 @@ def _reverse_complement_encoded(encoded: cp.ndarray) -> cp.ndarray:
     cp.ndarray
         Reverse complemented sequences
     """
-    # Complement: A<->T (0<->3), C<->G (1<->2)
-    # For valid bases: complement = 3 - x
-    # For N (-1): keep as -1
     rc = cp.where(encoded >= 0, 3 - encoded, encoded)
-    # Reverse along sequence axis
     return rc[:, ::-1]
-
-
-# =============================================================================
-# GPU-Accelerated PWM Scanning
-# =============================================================================
 
 
 @njit(cache=True)
@@ -539,7 +492,6 @@ def _compute_score_threshold_jit(
     """
     motif_len = pwm_log_odds.shape[0]
 
-    # Compute score range
     min_scores = np.empty(motif_len, dtype=np.float64)
     max_scores = np.empty(motif_len, dtype=np.float64)
 
@@ -563,27 +515,22 @@ def _compute_score_threshold_jit(
     if total_min >= total_max:
         return 0.0
 
-    # Create score bins
     num_bins_float = (total_max - total_min) / precision
-    num_bins = int(num_bins_float + 0.999999)  # ceil
+    num_bins = int(num_bins_float + 0.999999)
     if num_bins > 100000:
         num_bins = 100000
     step = (total_max - total_min) / num_bins
 
-    # Initialize probability distribution
     accum = np.zeros(num_bins + 1, dtype=np.float64)
     accum[0] = 1.0
     new_accum = np.zeros(num_bins + 1, dtype=np.float64)
 
-    # Process each position
     for pos in range(motif_len):
-        # Reset new_accum
         for i in range(num_bins + 1):
             new_accum[i] = 0.0
 
         pos_min = min_scores[pos]
 
-        # For each nucleotide
         for j in range(4):
             score_diff = pwm_log_odds[pos, j] - pos_min
             shift = int(score_diff / step)
@@ -598,15 +545,11 @@ def _compute_score_threshold_jit(
                 for i in range(num_bins + 1):
                     new_accum[i] += accum[i] * weight
             else:
-                # Shift probabilities
                 for i in range(shift, num_bins + 1):
                     new_accum[i] += accum[i - shift] * weight
 
-        # Swap accumulators
         accum, new_accum = new_accum, accum
 
-    # Compute min_delta: smallest gap between max and second-max log-odds
-    # at any position (used by MOODS when P(max_score) > pvalue)
     min_delta = np.inf
     for pos in range(motif_len):
         max1 = -np.inf
@@ -622,25 +565,20 @@ def _compute_score_threshold_jit(
         if delta < min_delta:
             min_delta = delta
 
-    # Find rightmost non-zero bin (max score may not land on last bin
-    # due to floating-point shift truncation in the DP)
     max_nonzero_bin = num_bins
     for i in range(num_bins, -1, -1):
         if accum[i] > 0.0:
             max_nonzero_bin = i
             break
 
-    # Scan from right tail (MOODS convention): accumulate P(score >= s)
     right_sum = accum[max_nonzero_bin]
     if right_sum > pvalue:
-        # P(max_score) alone exceeds pvalue — use MOODS heuristic:
-        # place threshold halfway between max and second-highest unique score
+        # QUIRK(MOODS): when P(max_score) > pvalue, place threshold halfway between max and second-highest score.
         return total_max - min_delta / 2.0
 
     for r in range(max_nonzero_bin - 1, -1, -1):
         right_sum += accum[r]
         if right_sum > pvalue:
-            # Threshold at next bin boundary above r
             return total_min + (r + 1) * step
 
     return total_min
@@ -787,10 +725,8 @@ def _scan_motifs_batch_gpu(
     n_seqs, max_len = encoded_seqs.shape
     n_motifs = len(pwm_list)
 
-    # Pre-allocate result array
     all_bound = np.zeros((n_motifs, n_seqs), dtype=np.bool_)
 
-    # Group motifs by length for efficient batch processing
     length_to_motifs: dict[int, list[int]] = {}
     for i, pwm in enumerate(pwm_list):
         motif_len = pwm.shape[0]
@@ -798,10 +734,8 @@ def _scan_motifs_batch_gpu(
             length_to_motifs[motif_len] = []
         length_to_motifs[motif_len].append(i)
 
-    # Create progress bar for motif processing
     pbar = tqdm(total=n_motifs, desc="Motifs", disable=not show_progress)
 
-    # Process each length group
     for motif_len, motif_indices in length_to_motifs.items():
         if max_len < motif_len:
             pbar.update(len(motif_indices))
@@ -809,11 +743,9 @@ def _scan_motifs_batch_gpu(
 
         n_positions = max_len - motif_len + 1
 
-        # Precompute position indices and length mask for this motif length
         position_indices = cp.arange(n_positions, dtype=cp.int32)[None, :]
         seq_len_mask = (position_indices + motif_len) <= seq_lengths[:, None]
 
-        # Precompute valid nucleotide masks and safe nucleotide slices for forward strand
         fw_valid_mask = cp.ones((n_seqs, n_positions), dtype=cp.bool_)
         fw_nucs_safe_list = []
         for pos_in_motif in range(motif_len):
@@ -821,11 +753,9 @@ def _scan_motifs_batch_gpu(
             fw_valid_mask &= nucs >= 0
             fw_nucs_safe_list.append(cp.clip(nucs, 0, 3))
 
-        # Combine masks once
         fw_combined_mask = fw_valid_mask & seq_len_mask
         del fw_valid_mask
 
-        # Precompute for reverse complement
         rc_nucs_safe_list = None
         rc_combined_mask = None
         if rc_seqs is not None:
@@ -838,37 +768,27 @@ def _scan_motifs_batch_gpu(
             rc_combined_mask = rc_valid_mask & seq_len_mask
             del rc_valid_mask
 
-        # Process motifs in batches within this length group
         for batch_start in range(0, len(motif_indices), motif_batch_size):
             batch_end = min(batch_start + motif_batch_size, len(motif_indices))
             batch_motif_indices = motif_indices[batch_start:batch_end]
             batch_size = len(batch_motif_indices)
 
-            # Stack PWMs for this batch - shape: (batch_size, motif_len, 4)
             batch_pwms = np.stack([pwm_list[i] for i in batch_motif_indices])
             batch_pwms_gpu = cp.asarray(batch_pwms, dtype=cp.float32)
             batch_thresholds = cp.asarray(thresholds[batch_motif_indices], dtype=cp.float32)
 
-            # Forward scan - compute scores for all motifs in batch
-            # Shape: (batch_size, n_seqs, n_positions)
             fw_scores = cp.zeros((batch_size, n_seqs, n_positions), dtype=cp.float32)
 
             for pos_in_motif in range(motif_len):
                 nucs_safe = fw_nucs_safe_list[pos_in_motif]
-                # batch_pwms_gpu[:, pos_in_motif, :] has shape (batch_size, 4)
-                # nucs_safe has shape (n_seqs, n_positions)
-                # Use advanced indexing for vectorized lookup
                 pos_scores = batch_pwms_gpu[:, pos_in_motif, :][:, nucs_safe]
                 fw_scores += pos_scores
 
-            # Apply masks
             fw_scores = cp.where(fw_combined_mask[None, :, :], fw_scores, -cp.inf)
 
-            # Check threshold - shape: (batch_size, n_seqs)
             fw_match = (fw_scores >= batch_thresholds[:, None, None]).any(axis=2)
 
             if rc_seqs is not None:
-                # Reverse complement scan
                 assert rc_nucs_safe_list is not None and rc_combined_mask is not None
                 rc_scores = cp.zeros((batch_size, n_seqs, n_positions), dtype=cp.float32)
 
@@ -885,28 +805,20 @@ def _scan_motifs_batch_gpu(
             else:
                 batch_bound = fw_match
 
-            # Transfer batch results to CPU
             batch_bound_cpu = cp.asnumpy(batch_bound)
             for local_idx, global_idx in enumerate(batch_motif_indices):
                 all_bound[global_idx] = batch_bound_cpu[local_idx]
 
-            # Update progress bar
             pbar.update(batch_size)
 
             del batch_pwms_gpu, fw_scores, fw_match, batch_bound
 
-        # Free memory after processing this length group
         del fw_nucs_safe_list, fw_combined_mask
         if rc_nucs_safe_list is not None:
             del rc_nucs_safe_list, rc_combined_mask
 
     pbar.close()
     return all_bound
-
-
-# =============================================================================
-# Statistical Tests
-# =============================================================================
 
 
 def _p_adjust_bh(p_values: np.ndarray) -> np.ndarray:
@@ -927,19 +839,15 @@ def _p_adjust_bh(p_values: np.ndarray) -> np.ndarray:
     if n == 0:
         return p_values.copy()
 
-    # Sort p-values
     sorted_idx = np.argsort(p_values)
     sorted_p = p_values[sorted_idx]
 
-    # Compute BH adjusted values
     rank = np.arange(1, n + 1)
     adjusted = sorted_p * n / rank
 
-    # Ensure monotonicity (cumulative minimum from right)
     adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
     adjusted = np.clip(adjusted, 0, 1)
 
-    # Restore original order
     result = np.empty(n)
     result[sorted_idx] = adjusted
     return result
@@ -1072,7 +980,6 @@ def sample_gc_matched_background(
     if isinstance(regions, dict):
         if isinstance(background_pool, dict):
             normalized = _normalize_background_groups(regions, background_pool)
-            # Only a None background normalizes to None.
             assert normalized is not None
             background_groups = normalized
         else:
@@ -1111,11 +1018,6 @@ def sample_gc_matched_background(
         replace=replace,
         rng=rng,
     )
-
-
-# =============================================================================
-# Main API
-# =============================================================================
 
 
 def enrichment(
@@ -1207,13 +1109,11 @@ def enrichment(
     """
     from scipy.stats import binom, hypergeom
 
-    # Determine method
     if method is None:
         method = "hypergeometric" if background is None else "binomial"
 
     background_groups = _normalize_background_groups(regions, background)
 
-    # Collect all unique regions
     all_region_groups = list(regions.values())
     if background_groups is not None:
         all_region_groups.extend(background_groups.values())
@@ -1222,11 +1122,9 @@ def enrichment(
 
     sequences = _fetch_region_sequences(all_regions, genome_fasta)
 
-    # OPTIMIZATION: Encode sequences ONCE upfront and keep on GPU
     logger.info("Encoding sequences for GPU...")
     encoded_seqs, seq_lengths = _encode_sequences_batch(sequences)
 
-    # Precompute reverse complement if needed
     if check_rc:
         rc_seqs = _reverse_complement_encoded(encoded_seqs)
     else:
@@ -1244,8 +1142,6 @@ def enrichment(
 
     resolved_bg_probs = _resolve_bg_probs(bg_probs, sequences)
 
-    # Scores and thresholds as snap.tl.motif_enrichment computes them, so the
-    # same motifs match the same regions
     logger.info("Precomputing score thresholds for all motifs...")
 
     pwm_list = [motif.to_log_odds(resolved_bg_probs, mode="snapatac2") for motif in motifs]
@@ -1255,25 +1151,19 @@ def enrichment(
 
     logger.info(f"Scanning {len(motifs)} motifs across {len(all_regions)} regions...")
 
-    # OPTIMIZATION: Batch scan all motifs at once using GPU
-    # This reduces GPU memory transfers and enables better parallelism
-    # Larger batch size = more GPU parallelism but more memory usage
     all_bound = _scan_motifs_batch_gpu(
         encoded_seqs, seq_lengths, pwm_list, thresholds, rc_seqs, motif_batch_size=motif_batch_size
     )
 
-    # Free GPU memory after scanning
     del encoded_seqs, seq_lengths, rc_seqs
     mempool.free_all_blocks()
 
-    # Compute statistics for all motifs at once using vectorized operations
     n_motifs = len(motifs)
     n_groups = len(regions)
     n_seqs = all_bound.shape[1]
 
     default_bound_bg = all_bound.sum(axis=1) if background_groups is None else None
 
-    # Preallocate result arrays
     total_results = n_motifs * n_groups
     motif_ids = []
     motif_names = []
@@ -1299,14 +1189,12 @@ def enrichment(
             total_bg = len(bg_indices)
             bound_bg = all_bound[:, bg_indices].sum(axis=1)
 
-        # Vectorized foreground computation for all motifs
-        bound_fg = all_bound[:, fg_indices].sum(axis=1)  # Shape: (n_motifs,)
+        bound_fg = all_bound[:, fg_indices].sum(axis=1)
 
         for i, motif in enumerate(motifs):
             bf = bound_fg[i]
             bb = bound_bg[i]
 
-            # Compute fold change
             if bf == 0:
                 log_fc = 0.0 if bb == 0 else float("-inf")
             elif bb == 0:
@@ -1326,19 +1214,16 @@ def enrichment(
             N_bg_arr[result_idx] = total_bg
             result_idx += 1
 
-    # Compute p-values (vectorized)
     p_values = np.zeros(total_results)
 
     up_idx = fold_changes >= 0
     down_idx = fold_changes < 0
 
     if method == "binomial":
-        # Binomial test
         bg_prob = np.clip(n_bg_arr / N_bg_arr, 1e-10, 1 - 1e-10)
         p_values[up_idx] = binom.sf(n_fg_arr[up_idx] - 1, N_fg_arr[up_idx], bg_prob[up_idx])
         p_values[down_idx] = binom.cdf(n_fg_arr[down_idx], N_fg_arr[down_idx], bg_prob[down_idx])
     elif method == "hypergeometric":
-        # Hypergeometric test
         p_values[up_idx] = hypergeom.sf(n_fg_arr[up_idx] - 1, N_bg_arr[up_idx], n_bg_arr[up_idx], N_fg_arr[up_idx])
         p_values[down_idx] = hypergeom.cdf(
             n_fg_arr[down_idx], N_bg_arr[down_idx], n_bg_arr[down_idx], N_fg_arr[down_idx]
@@ -1348,7 +1233,6 @@ def enrichment(
 
     p_values = np.clip(p_values, 1e-300, 1.0)
 
-    # Organize results by group
     result = {}
     unique_groups = list(regions.keys())
 
@@ -1371,11 +1255,6 @@ def enrichment(
 
     logger.info("Motif enrichment analysis complete")
     return result
-
-
-# =============================================================================
-# GSEA-based Motif Enrichment
-# =============================================================================
 
 
 def gsea(
@@ -1497,7 +1376,7 @@ def gsea(
 
     if backend == "gseapy":
         try:
-            import gseapy  # noqa: F401  (only checks that it is installed)
+            import gseapy  # noqa: F401
         except ImportError as exc:
             raise ImportError("gseapy is required for backend='gseapy'. Install it with: pip install gseapy") from exc
     elif backend == "gpu":
@@ -1505,15 +1384,12 @@ def gsea(
     else:
         raise ValueError(f"Unknown backend: {backend!r}. Use 'gpu' or 'gseapy'.")
 
-    # ------------------------------------------------------------------
-    # Build motif gene sets from adata.varm[motif_key]
-    # ------------------------------------------------------------------
     if motif_key not in adata.varm:
         raise KeyError(
             f"'{motif_key}' not found in adata.varm. Run ga.motif.scan first to populate the motif match matrix."
         )
 
-    motif_match = adata.varm[motif_key]  # peaks × motifs  (sparse bool)
+    motif_match = adata.varm[motif_key]
     motif_names_list = list(adata.uns["motif_name"])
     peak_names = adata.var_names
 
@@ -1533,9 +1409,6 @@ def gsea(
 
     logger.info(f"Built {len(feature_sets):,} motif feature sets (≥{min_size} peaks; filter to ≥{min_size})")
 
-    # ------------------------------------------------------------------
-    # Internal helpers: run GSEA for a single ranked DataFrame
-    # ------------------------------------------------------------------
     def _run_one_gseapy(df: pd.DataFrame, group_label: str = "") -> pd.DataFrame:
         import gseapy as gp
 
@@ -1635,9 +1508,6 @@ def gsea(
 
     _run_one = _run_one_gpu if backend == "gpu" else _run_one_gseapy
 
-    # ------------------------------------------------------------------
-    # Dispatch: single DataFrame or dict of DataFrames
-    # ------------------------------------------------------------------
     if isinstance(rankings, dict):
         output: dict[str, pd.DataFrame] = {}
         for group, df in rankings.items():
@@ -1647,11 +1517,6 @@ def gsea(
     else:
         logger.info(f"Running GSEA ({backend}) on provided rankings...")
         return _run_one(rankings)
-
-
-# =============================================================================
-# Regression-based motif enrichment (MEIRLOP-style)
-# =============================================================================
 
 
 def _dinucleotide_frequencies(encoded: cp.ndarray) -> np.ndarray:
@@ -1671,7 +1536,6 @@ def _dinucleotide_frequencies(encoded: cp.ndarray) -> np.ndarray:
     """
     a, b = encoded[:, :-1], encoded[:, 1:]
     valid = (a >= 0) & (b >= 0)
-    # -1 codes collapse into bucket 16, which is then discarded.
     code = cp.where(valid, a.astype(cp.int16) * 4 + b.astype(cp.int16), 16)
     total = cp.maximum(valid.sum(axis=1), 1).astype(cp.float32)
     out = cp.empty((encoded.shape[0], 16), dtype=cp.float32)
@@ -1695,10 +1559,7 @@ def _design_products(X: cp.ndarray) -> tuple[cp.ndarray, np.ndarray, np.ndarray]
     return X[:, rows] * X[:, cols], rows, cols
 
 
-# IRLS residual and weight in one pass: clip eta, sigmoid, then y - mu and
-# mu(1 - mu) floored at 1e-10. Unfused this is five FP64 elementwise kernels
-# and the slowest part of an iteration. Clamps are comparisons, not fmin/fmax,
-# so a NaN eta propagates to the outputs exactly as it does through cp.clip.
+# QUIRK(C / CUDA fmin/fmax): IEEE fmin/fmax swallow NaN, unlike cp.clip; use comparisons to propagate NaN.
 _logistic_residual_weight_kernel = cp.ElementwiseKernel(
     "float64 eta, float64 y",
     "float64 resid, float64 w",
@@ -1746,11 +1607,8 @@ def _fit_logistic_batch(
     converged = cp.zeros(n_motifs, dtype=bool)
 
     for _ in range(max_iter):
-        # the kernel clips eta so exp() stays finite for separated fits
         resid, w = _logistic_residual_weight_kernel(beta @ X.T, Y)
         grad = resid @ X
-        # X.T diag(w) X for every motif at once as one GEMM against the
-        # precomputed column products; ~7x faster than the equivalent einsum.
         upper = w @ Z
         hessian = cp.empty((n_motifs, n_params, n_params), dtype=cp.float64)
         hessian[:, rows, cols] = upper
@@ -2097,10 +1955,6 @@ def enrichment_regression(
 
     need_dinucleotide = covariate_mode in ("dinucleotide", "gc")
     if precomputed_hits is not None:
-        # Validated against the FULL region list the caller passed, then cut to
-        # the regions that survived the finite-score filter -- the cache is
-        # indexed by the question asked, not by whichever scores happen to be
-        # finite in this particular call.
         presence, dinuc, resolved_bg_probs = _validated_hits(
             precomputed_hits, motifs, regions, pvalue, check_rc, bg_probs, need_dinucleotide
         )
@@ -2138,8 +1992,8 @@ def enrichment_regression(
         design.append(_standardise(dinuc[:, :15].astype(np.float64)))
         n_cov = 15
     elif covariate_mode == "gc":
-        gc = dinuc[:, [5, 6, 9, 10]].sum(axis=1).astype(np.float64)  # CC CG GC GG
-        cg = dinuc[:, 6].astype(np.float64)  # CpG
+        gc = dinuc[:, [5, 6, 9, 10]].sum(axis=1).astype(np.float64)
+        cg = dinuc[:, 6].astype(np.float64)
         c_plus_g = np.clip(gc, 1e-9, None)
         design.append(_standardise(np.column_stack([gc, cg / c_plus_g])))
         n_cov = 2
@@ -2181,8 +2035,6 @@ def enrichment_regression(
     del X, products
     mempool.free_all_blocks()
 
-    # A separated or degenerate fit produces a huge coefficient with a huge
-    # standard error; flag it rather than reporting a z of 0.001 as "not significant".
     ok = converged & np.isfinite(coefs) & np.isfinite(ses) & (ses > 0)
     z = np.divide(coefs, ses, out=np.full(n_motifs, np.nan), where=ok)
     p = np.where(ok, 2.0 * norm.sf(np.abs(np.nan_to_num(z))), 1.0)

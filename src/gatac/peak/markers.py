@@ -29,14 +29,8 @@ from cupyx.scipy.special import betainc
 
 logger = logging.getLogger(__name__)
 
-# GPU memory pools
 mempool = cp.get_default_memory_pool()
 pinned_mempool = cp.get_default_pinned_memory_pool()
-
-
-# =============================================================================
-# GPU-accelerated Binomial Test Functions
-# =============================================================================
 
 
 def _binomial_sf_gpu(k: cp.ndarray, n: cp.ndarray, p: cp.ndarray) -> cp.ndarray:
@@ -68,7 +62,6 @@ def _binomial_sf_gpu(k: cp.ndarray, n: cp.ndarray, p: cp.ndarray) -> cp.ndarray:
 
     result = cp.zeros_like(k, dtype=cp.float64)
 
-    # Normal case: 0 <= k < n
     valid = (k >= 0) & (k < n) & (p > 0) & (p < 1)
     if cp.any(valid):
         k_valid = k[valid]
@@ -76,7 +69,6 @@ def _binomial_sf_gpu(k: cp.ndarray, n: cp.ndarray, p: cp.ndarray) -> cp.ndarray:
         p_valid = p[valid]
         result[valid] = betainc(k_valid + 1, n_valid - k_valid, p_valid)
 
-    # Edge cases
     result[k >= n] = 0.0
     result[p <= 0] = 0.0
     result[(p >= 1) & (k < n)] = 1.0
@@ -99,22 +91,18 @@ def _p_adjust_bh_gpu(p: cp.ndarray) -> cp.ndarray:
     if n == 0:
         return p
 
-    # Sort p-values in descending order
     by_descend = cp.argsort(p)[::-1]
     by_orig = cp.argsort(by_descend)
 
-    # Steps: n/n, n/(n-1), ..., n/1
     steps = float(n) / cp.arange(n, 0, -1, dtype=cp.float64)
     p_sorted = p[by_descend]
     q_raw = steps * p_sorted
 
-    # Forward cumulative minimum (transfer to CPU since cupy doesn't support it)
-    # This ensures q[i] <= q[i+1] in the sorted order
+    # QUIRK(CuPy): lacks minimum.accumulate, so run cumulative minimum on CPU.
     q_cpu = q_raw.get()
     q_cummin = np.minimum.accumulate(q_cpu)
     q = cp.asarray(q_cummin)
 
-    # Clip to [0, 1]
     q = cp.minimum(q, 1.0)
 
     return q[by_orig]
@@ -127,7 +115,7 @@ def _binarize_matrix_gpu(X) -> cusp.csr_matrix:
     elif isinstance(X, cusp.csc_matrix):
         X_gpu = X.tocsr()
     elif sp.issparse(X):
-        X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC
+        X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X  # type: ignore[attr-defined]
         X_gpu = cusp.csr_matrix(
             (cp.asarray(X_csr.data, dtype=cp.float32), cp.asarray(X_csr.indices), cp.asarray(X_csr.indptr)),
             shape=X_csr.shape,
@@ -181,23 +169,17 @@ def _binomial_test_gpu(
     """
     n_features = len(fg_counts)
 
-    # Compute means (proportions)
     mean_fg = fg_counts / n_fg
     mean_bg = bg_counts / n_bg
     mean_diff = mean_fg - mean_bg
 
-    # Log2 fold change with offset (following ArchR: offset = 1)
     offset = 1.0
     log2_fc = cp.log2((fg_counts + offset) / (bg_counts + offset))
 
-    # Binomial test (two-sided, following ArchR's .sparseMatBinomTest)
     p_values = cp.zeros(n_features, dtype=cp.float64)
 
-    # Where foreground has higher proportion
     fg_higher = mean_fg >= mean_bg
 
-    # P(X >= k) = sf(k-1) where X ~ Binom(n_fg, p_bg)
-    # Use max(bg_counts, 1) / n_bg as background probability (ArchR approach)
     if cp.any(fg_higher):
         p_bg = cp.maximum(bg_counts[fg_higher], 1.0) / n_bg
         p_one_sided = _binomial_sf_gpu(
@@ -205,7 +187,6 @@ def _binomial_test_gpu(
         )
         p_values[fg_higher] = cp.minimum(2.0 * p_one_sided, 1.0)
 
-    # Where background has higher proportion
     bg_higher = ~fg_higher
     if cp.any(bg_higher):
         p_fg = cp.maximum(fg_counts[bg_higher], 1.0) / n_fg
@@ -315,10 +296,8 @@ def markers(
     """
     logger.info(f"Running marker peak detection for groups in '{groupby}'")
 
-    # Set random seed for reproducibility
     np.random.seed(seed)
 
-    # Get matrix
     backed = adata.isbacked
     if backed and use_raw and adata.raw is not None:
         raise ValueError("use_raw is not supported on a backed AnnData")
@@ -326,14 +305,12 @@ def markers(
     var_names = adata.raw.var_names if use_raw and adata.raw is not None else adata.var_names
     var_names = np.asarray(var_names)
 
-    # Get group labels
     if groupby not in adata.obs:
         raise ValueError(f"'{groupby}' not found in adata.obs")
 
     group_labels = np.asarray(adata.obs[groupby])
     unique_groups = np.unique(group_labels)
 
-    # Determine which groups to test
     if groups is None:
         test_groups = list(unique_groups)
     elif isinstance(groups, str):
@@ -341,7 +318,6 @@ def markers(
     else:
         test_groups = list(groups)
 
-    # Validate groups
     for g in test_groups:
         if g not in unique_groups:
             raise ValueError(f"Group '{g}' not found in '{groupby}'")
@@ -355,13 +331,10 @@ def markers(
     logger.info(f"Testing {len(test_groups)} groups, {n_features:,} features, {n_cells:,} cells")
     logger.info(f"Using max_cells={max_cells} per group for balanced comparison")
 
-    # The cells each group is tested on, drawn first: a backed matrix is then
-    # read for these cells only
     samples = {}
     for group in test_groups:
         logger.debug(f"Processing group: {group}")
 
-        # Get cell indices for foreground and background
         fg_mask = group_labels == group
         fg_indices_all = np.where(fg_mask)[0]
 
@@ -384,12 +357,9 @@ def markers(
             logger.warning(f"No cells in background for group '{group}', skipping")
             continue
 
-        # Subsample to max_cells (following ArchR approach)
-        # This balances foreground and background and controls test sensitivity
         n_fg_sample = min(n_fg_total, max_cells)
         n_bg_sample = min(n_bg_total, max_cells)
 
-        # For fair comparison, use equal sample sizes when possible
         n_sample = min(n_fg_sample, n_bg_sample)
 
         if n_fg_total > n_sample:
@@ -408,7 +378,6 @@ def markers(
             f"background {len(bg_indices)} cells (from {n_bg_total})"
         )
 
-    # Binarize matrix on GPU
     logger.debug("Binarizing matrix on GPU")
     if backed:
         from gatac.io._h5counts import gpu_csr
@@ -419,7 +388,6 @@ def markers(
     else:
         X_binary = _binarize_matrix_gpu(X)
 
-    # Store results
     results = {}
 
     for group, (fg_indices, bg_indices) in samples.items():
@@ -427,16 +395,12 @@ def markers(
         fg_indices = cp.asarray(fg_indices)
         bg_indices = cp.asarray(bg_indices)
 
-        # Compute group statistics
         fg_counts, bg_counts, n_fg, n_bg = _compute_group_stats_gpu(X_binary, fg_indices, bg_indices)
 
-        # Run binomial test
         p_values, log2_fc, mean_fg, mean_bg, mean_diff = _binomial_test_gpu(fg_counts, bg_counts, n_fg, n_bg)
 
-        # FDR correction
         fdr = _p_adjust_bh_gpu(p_values)
 
-        # Create result DataFrame
         df = pd.DataFrame(
             {
                 "feature": np.asarray(var_names, dtype=object),
@@ -449,11 +413,9 @@ def markers(
             }
         )
 
-        # Apply filters
         if min_pct > 0 or min_log2_fc > 0:
             df = df[((df["mean_fg"] >= min_pct) | (df["mean_bg"] >= min_pct)) & (df["log2_fc"].abs() >= min_log2_fc)]
 
-        # Sort by FDR, then by absolute log2_fc; ties keep the feature order
         df = (
             df.assign(_abs_log2_fc=df["log2_fc"].abs())
             .sort_values(["fdr", "_abs_log2_fc"], ascending=[True, False], kind="stable")
@@ -464,7 +426,6 @@ def markers(
         results[group] = df
         logger.debug(f"  Found {len(df)} features for '{group}'")
 
-    # Store in adata.uns (for a backed AnnData opened "r+", in its file too)
     stored = {
         "params": {
             "groupby": groupby,
@@ -483,7 +444,6 @@ def markers(
 
         _store_results(adata, uns={key_added: stored})
 
-    # Clean up GPU memory
     mempool.free_all_blocks()
     pinned_mempool.free_all_blocks()
     gc.collect()

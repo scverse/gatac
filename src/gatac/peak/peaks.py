@@ -34,16 +34,10 @@ from . import _macs
 
 logger = logging.getLogger(__name__)
 
-# GPU memory pool references
 mempool = cp.get_default_memory_pool()
 pinned_mempool = cp.get_default_pinned_memory_pool()
 
 
-# =============================================================================
-# Reading the fragments of the groups
-# =============================================================================
-
-# Host memory a group's fragments take while read: uint32 starts and ends
 _HOST_BYTES_PER_FRAGMENT = 8
 
 
@@ -87,7 +81,7 @@ def _available_host_memory() -> int:
             root, limit_file, used_key = Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "total_rss"
         else:
             continue
-        # The limit may be set on any ancestor (SLURM sets it on the job)
+        # QUIRK(SLURM / cgroups): memory limit may be set on any ancestor cgroup.
         d = root / path.lstrip("/")
         while True:
             try:
@@ -155,7 +149,6 @@ def _read_groups(
     names = list(chroms) if chroms is not None else list(fragments.chroms)
     lut = cp.asarray(cell_group, dtype=cp.int64)
     n_chroms = len(names)
-    # iter_batches takes any array of names, not only a Sequence
     for df in fragments.iter_batches(["chrom", "start", "end"], batch_size, chroms=chroms, cells=cells):
         if len(df) == 0:
             continue
@@ -179,11 +172,6 @@ def _concat_group(chunks: dict) -> dict:
         parts = chunks.pop(c)
         out[c] = (np.concatenate([s for s, _ in parts]), np.concatenate([e for _, e in parts]))
     return out
-
-
-# =============================================================================
-# Main Public API
-# =============================================================================
 
 
 def call(
@@ -310,7 +298,6 @@ def call(
     if macs3_version not in ("3.0", "3.1"):
         raise ValueError(f"macs3_version must be '3.0' or '3.1', got {macs3_version!r}")
 
-    # Get genome length
     if isinstance(genome, str):
         chrom_sizes = get_chrom_sizes(genome)
     else:
@@ -318,7 +305,6 @@ def call(
     genome_length = sum(chrom_sizes.values())
     logger.info(f"Using genome length: {genome_length:,} bp")
 
-    # Get cluster assignments
     if groupby not in adata.obs.columns:
         raise ValueError(f"'{groupby}' not found in adata.obs")
 
@@ -343,9 +329,7 @@ def call(
     )
     chroms = sorted(chrom_sizes) if filter_chromosomes else None
 
-    # (file, cells, their groups) to read
     if parquet_path.is_dir():
-        # Directory mode - use source_file obs
         if "source_file" not in adata.obs.columns:
             raise ValueError(
                 "parquet_path is a directory but 'source_file' not in adata.obs. "
@@ -365,9 +349,6 @@ def call(
     else:
         sources = [(FragmentFile(parquet_path), adata.obs_names.to_numpy()[has_group], cell_group[has_group])]
 
-    # Groups are read together, in as few passes over the files as the host
-    # memory allows, and called smallest first so that each group's call
-    # runs with the fragments of fewer groups still held
     n_frag = _group_fragment_counts(sources, len(groups))
     if host_memory_gb is None:
         budget = 0.5 * _available_host_memory()
@@ -454,13 +435,9 @@ def _iterative_merge_numba(
     n = len(starts)
     keep_mask = np.zeros(n, dtype=np.bool_)
 
-    # Pre-compute group boundaries for faster access
-    # Find first and last index of each group
     group_start_idx = np.zeros(n_groups, dtype=np.int64)
     group_end_idx = np.zeros(n_groups, dtype=np.int64)
 
-    # Since data is sorted by position and groups are contiguous,
-    # we can find boundaries efficiently
     if n > 0:
         group_start_idx[0] = 0
         for i in range(1, n):
@@ -469,7 +446,6 @@ def _iterative_merge_numba(
                 group_start_idx[group_ids[i]] = i
         group_end_idx[group_ids[n - 1]] = n
 
-    # Process each group in parallel
     for group_id in prange(n_groups):
         start_i = group_start_idx[group_id]
         end_i = group_end_idx[group_id]
@@ -482,12 +458,10 @@ def _iterative_merge_numba(
             keep_mask[start_i] = True
             continue
 
-        # Track which peaks in the group are still available
         available = np.ones(n_group, dtype=np.bool_)
 
         while True:
-            # Find the best available peak (highest p_value); among equal
-            # p-values the last in position order, as Rust's max_by in SnapATAC2
+            # QUIRK(SnapATAC2): tie-break equal p-values to the last in position order, matching Rust's max_by.
             best_local_idx = -1
             best_pval = -np.inf
 
@@ -501,18 +475,15 @@ def _iterative_merge_numba(
             if best_local_idx == -1:
                 break
 
-            # Keep this peak
             best_idx = start_i + best_local_idx
             keep_mask[best_idx] = True
 
-            # Remove all overlapping peaks
             best_start = starts[best_idx]
             best_end = ends[best_idx]
 
             for i in range(n_group):
                 if available[i]:
                     idx = start_i + i
-                    # Check overlap: start < best_end AND end > best_start
                     if starts[idx] < best_end and ends[idx] > best_start:
                         available[i] = False
 
@@ -552,18 +523,14 @@ def _find_overlapping_groups_with_chroms_numba(starts: np.ndarray, ends: np.ndar
     current_chrom = chroms[0]
 
     for i in range(1, n):
-        # New group if chromosome changes or no overlap
         if chroms[i] != current_chrom:
-            # Chromosome change - start new group
             current_group += 1
             current_chrom = chroms[i]
             current_end = ends[i]
         elif starts[i] <= current_end:
-            # Same chromosome, overlapping - extend group
             if ends[i] > current_end:
                 current_end = ends[i]
         else:
-            # Same chromosome, no overlap - new group
             current_group += 1
             current_end = ends[i]
         group_ids[i] = current_group
@@ -629,14 +596,12 @@ def merge(
     ...     half_width=250,
     ... )
     """
-    # Handle AnnData input
     if hasattr(peaks, "uns"):
         adata = peaks
         if use_rep not in adata.uns:
             raise ValueError(f"'{use_rep}' not found in adata.uns")
         peaks_dict = adata.uns[use_rep]
 
-        # Try to infer chrom_sizes if not provided
         if chrom_sizes is None:
             if "reference_sequences" in adata.uns:
                 ref_seqs = adata.uns["reference_sequences"]
@@ -665,7 +630,6 @@ def merge(
     required_cols = {"chrom", "start", "end", "p_value"}
     expanded_peaks = []
 
-    # Process each group's peaks - expand summits to fixed width
     for _, df in peaks_dict.items():
         if df is None or len(df) == 0:
             continue
@@ -675,7 +639,6 @@ def merge(
 
         df_copy = df.copy()
 
-        # Calculate summit position using numpy for speed
         start_vals = df_copy["start"].values.astype(np.int64)
         if "peak" in df_copy.columns:
             peak_vals = df_copy["peak"].values.astype(np.int64)
@@ -684,10 +647,10 @@ def merge(
             end_vals = df_copy["end"].values.astype(np.int64)
             summit = (start_vals + end_vals) // 2
 
-        # Expand to fixed width - match SnapATAC2's half-open interval convention
+        # QUIRK(SnapATAC2): expand summits as half-open intervals [summit - half_width, summit + half_width + 1).
         start = np.maximum(summit - half_width, 0)
         df_copy["start"] = start
-        df_copy["end"] = summit + half_width + 1  # +1 for half-open interval
+        df_copy["end"] = summit + half_width + 1
         df_copy["peak"] = summit - start
 
         expanded_peaks.append(df_copy)
@@ -699,91 +662,64 @@ def merge(
             return None
         return result
 
-    # Concatenate all peaks and move to GPU
     all_peaks = pd.concat(expanded_peaks, ignore_index=True)
     all_peaks_gpu = cudf.DataFrame(all_peaks)
 
-    # Get arrays on GPU
     starts_cp = all_peaks_gpu["start"].to_cupy().astype(cp.int64)
     ends_cp = all_peaks_gpu["end"].to_cupy().astype(cp.int64)
     p_values_cp = all_peaks_gpu["p_value"].to_cupy().astype(cp.float64)
 
-    # Create chromosome encoding on GPU
     chrom_cat = all_peaks_gpu["chrom"].astype("category")
     chrom_codes_cp = chrom_cat.cat.codes.to_cupy().astype(cp.int32)
 
-    # Peaks are merged unclipped (start saturating at 0) and clipped to the
-    # chromosome afterwards, as SnapATAC2 does
+    # QUIRK(SnapATAC2): merge unclipped (start saturating at 0) and clip to chromosome ends afterwards.
     starts_cp = cp.maximum(starts_cp, 0)
 
-    # Global sort: by chromosome code, then by start, then by end
-    # Use composite key for stable sorting on GPU
     max_pos = int(cp.max(ends_cp)) + 1
     sort_key = chrom_codes_cp.astype(cp.int64) * (max_pos * max_pos) + starts_cp * max_pos + ends_cp
     global_sort_idx = cp.argsort(sort_key)
 
-    # Apply sort to all arrays
     sorted_starts = starts_cp[global_sort_idx]
     sorted_ends = ends_cp[global_sort_idx]
     sorted_pvals = p_values_cp[global_sort_idx]
     sorted_chroms = chrom_codes_cp[global_sort_idx]
 
-    # Process ALL chromosomes in ONE batch using combined approach:
-    # 1. Find overlapping groups (treating chromosome changes as group boundaries)
-    # 2. Run iterative merge on all groups in parallel
-
-    # Find overlapping groups with chromosome boundaries
-    # A new group starts when: (a) chromosome changes OR (b) no overlap with previous
-    # Transfer to CPU once for the grouping/merge algorithm
     sorted_starts_np = cp.asnumpy(sorted_starts)
     sorted_ends_np = cp.asnumpy(sorted_ends)
     sorted_pvals_np = cp.asnumpy(sorted_pvals)
     sorted_chroms_np = cp.asnumpy(sorted_chroms)
 
-    # Use optimized numba function for grouping with chromosome awareness
     group_ids_np, n_groups = _find_overlapping_groups_with_chroms_numba(
         sorted_starts_np, sorted_ends_np, sorted_chroms_np
     )
 
-    # Run parallel iterative merge across all groups
     keep_mask_np = _iterative_merge_numba(sorted_starts_np, sorted_ends_np, sorted_pvals_np, group_ids_np, n_groups)
 
-    # Transfer result back to GPU
     keep_mask_cp = cp.asarray(keep_mask_np)
 
-    # Get kept indices in original order
     kept_sorted_indices = cp.where(keep_mask_cp)[0]
     kept_original_indices = global_sort_idx[kept_sorted_indices]
 
-    # Filter on GPU and convert back
     if len(kept_original_indices) == 0:
         result = pd.DataFrame(columns=all_peaks.columns)
     else:
-        # Use GPU filtering
         result_gpu = all_peaks_gpu.iloc[cp.asnumpy(kept_original_indices)]
         result = result_gpu.to_pandas()
 
-    # Cleanup GPU memory
     del all_peaks_gpu, starts_cp, ends_cp, p_values_cp, chrom_codes_cp
     del sorted_starts, sorted_ends, sorted_pvals, sorted_chroms, global_sort_idx
     mempool.free_all_blocks()
     pinned_mempool.free_all_blocks()
 
-    # Deduplicate exact duplicates (same chrom, start, end) keeping most significant
     if len(result) > 0 and "p_value" in result.columns:
         logger.debug(f"Deduplicating {len(result):,} peaks...")
 
-        # Convert to cuDF for GPU-accelerated groupby
         result_gpu = cudf.DataFrame(result)
 
-        # Sort by p-value to ensure most significant is first in each group
-        # p-values are -log10(p), so higher values are MORE significant
         result_gpu = result_gpu.sort_values("p_value", ascending=False)
 
-        # Drop duplicates based on (chrom, start, end), keeping first (most significant)
         result_gpu = result_gpu.drop_duplicates(subset=["chrom", "start", "end"], keep="first")
 
-        # Convert back to pandas
         result = result_gpu.to_pandas()
 
         del result_gpu
@@ -792,7 +728,6 @@ def merge(
 
         logger.debug(f"After deduplication: {len(result):,} peaks")
 
-    # Clip to the chromosomes, as SnapATAC2's clip_peak
     if len(result) > 0:
         size = result["chrom"].map(chrom_sizes).to_numpy(dtype=np.float64)
         known = ~np.isnan(size)
@@ -805,7 +740,6 @@ def merge(
         result["start"] = new_start
         result["end"] = new_end
 
-    # Store in AnnData if requested
     if adata is not None and inplace:
         adata.uns[key_added] = result
         return None
@@ -873,30 +807,23 @@ def _peak_key_counts_gpu(
     del chrom
 
     if counting_strategy == "fragment":
-        # Frag overlaps peak if: frag_start < peak_end AND frag_end > peak_start
         lo = cp.searchsorted(peak_starts, start - max_width, side="right")
         hi = cp.searchsorted(peak_starts, end, side="left")
         f, p = _expand_ranges(lo, hi)
         keep = peak_ends[p] > start[f]
         f, p = f[keep], p[keep]
     elif disjoint:
-        # Insertions at start and end - 1. Peaks from peak.merge never
-        # overlap, so the peak holding a position is the last one starting
-        # at or before it
         ins2 = end - 1
         idx1 = cp.searchsorted(peak_starts, start, side="right") - 1
         valid1 = (idx1 >= 0) & (start < peak_ends[idx1])
         idx2 = cp.searchsorted(peak_starts, ins2, side="right") - 1
         valid2 = (idx2 >= 0) & (ins2 < peak_ends[idx2])
         if counting_strategy == "paired-insertion":
-            # Both insertions in one peak: count the fragment once
             valid2 &= ~valid1 | (idx1 != idx2)
         v1, v2 = cp.flatnonzero(valid1), cp.flatnonzero(valid2)
         f, p = cp.concatenate([v1, v2]), cp.concatenate([idx1[v1], idx2[v2]])
         del ins2, idx1, idx2, valid1, valid2, v1, v2
     else:
-        # A peak_file may hold overlapping peaks: then every peak starting
-        # within the widest peak's width before the position is a candidate
         fs, ps = [], []
         for pos in (start, end - 1):
             lo = cp.searchsorted(peak_starts, pos - max_width, side="right")
@@ -907,7 +834,6 @@ def _peak_key_counts_gpu(
             ps.append(p[keep])
         f, p = cp.concatenate(fs), cp.concatenate(ps)
         if counting_strategy == "paired-insertion":
-            # A fragment with both insertions in one peak counts once
             pair = cp.unique(f * len(peak_starts) + p)
             f, p = pair // len(peak_starts), pair % len(peak_starts)
     del start, end
@@ -970,7 +896,6 @@ def _assemble_rows(parts: list, n_cells: int, n_peaks: int):
     for rows, *_ in parts:
         hits[rows] += 1
     if hits.max(initial=0) > 1:
-        # the same cell in several files (a list of files): sum them
         rows = np.concatenate([np.repeat(r, n) for r, n, _, _ in parts])
         X = sp.coo_matrix(
             (np.concatenate([d for *_, d in parts]), (rows, np.concatenate([c for _, _, c, _ in parts]))),
@@ -982,7 +907,6 @@ def _assemble_rows(parts: list, n_cells: int, n_peaks: int):
     for rows, n, _, _ in parts:
         row_nnz[rows] = n
     nnz = int(row_nnz.sum())
-    # one index dtype for both arrays, as scipy picks it
     idx_dtype: type[np.signedinteger] = np.int32 if max(nnz, n_peaks) <= np.iinfo(np.int32).max else np.int64
     indptr = np.zeros(n_cells + 1, dtype=idx_dtype)
     np.cumsum(row_nnz, out=indptr[1:])
@@ -990,8 +914,6 @@ def _assemble_rows(parts: list, n_cells: int, n_peaks: int):
     data = np.empty(nnz, dtype=optimize_sparse_matrix_dtype(max_count) if nnz else np.int32)
     indices = np.empty(nnz, dtype=idx_dtype)
     for rows, n, c, d in parts:
-        # each file's rows go to their place in the matrix: one slice when
-        # they are consecutive (rows are sorted)
         if rows[-1] - rows[0] + 1 == len(rows):
             lo = int(indptr[rows[0]])
             data[lo : lo + len(d)] = d
@@ -1099,9 +1021,7 @@ def make_matrix(
     """
     from anndata import AnnData as AD
 
-    # Get peaks: a peak_file takes precedence over use_rep
     if peak_file is not None:
-        # Read from BED file
         peaks_df = read_bed(peak_file)
     elif use_rep is not None:
         if use_rep not in adata.uns:
@@ -1115,7 +1035,6 @@ def make_matrix(
     else:
         raise ValueError("Must specify either peak_file or use_rep")
 
-    # Get chrom sizes for filtering
     if isinstance(genome, str):
         chrom_sizes = get_chrom_sizes(genome)
     else:
@@ -1124,22 +1043,17 @@ def make_matrix(
 
     logger.info(f"Counting fragments in {len(peaks_df):,} peaks")
 
-    # Sort peaks
     peaks_df = peaks_df.sort_values(["chrom", "start"]).reset_index(drop=True)
     n_cells = len(adata.obs)
     n_peaks = len(peaks_df)
 
-    # Only fragments on chromosomes with peaks can overlap one
     allowed = set(chrom_names) if filter_chromosomes and chrom_names is not None else None
     chroms = [c for c in pd.unique(peaks_df["chrom"].astype(str)) if allowed is None or c in allowed]
 
-    # Create cell index mapping (barcode -> row index)
     barcode_to_idx = {cell: idx for idx, cell in enumerate(adata.obs.index)}
     all_barcodes = set(adata.obs.index)
 
-    # Determine parquet files to process
     if isinstance(parquet_path, list):
-        # List of parquet files provided directly
         parquet_files = [Path(p) for p in parquet_path]
         file_to_barcodes = dict.fromkeys(parquet_files, all_barcodes)
         logger.info(f"Processing {len(parquet_files)} parquet files (list mode)")
@@ -1147,11 +1061,9 @@ def make_matrix(
         parquet_path = Path(parquet_path)
 
         if parquet_path.is_dir():
-            # Directory mode - use source_file obs to map cells to files
             if "source_file" not in adata.obs.columns:
                 raise ValueError("parquet_path is a directory but 'source_file' not in adata.obs")
 
-            # Group barcodes by source file
             file_to_barcodes = defaultdict(set)
             for barcode, src_file in adata.obs["source_file"].items():
                 parquet_name = _source_parquet_name(src_file)
@@ -1161,12 +1073,10 @@ def make_matrix(
             parquet_files = list(file_to_barcodes.keys())
             logger.info(f"Processing {len(parquet_files)} parquet files (directory mode)")
         else:
-            # Single file mode
             parquet_files = [parquet_path]
             file_to_barcodes = {parquet_path: all_barcodes}
             logger.info("Processing single parquet file")
 
-    # Process each parquet file
     n_files = len(parquet_files)
     if verbose == "tqdm" or verbose is True:
         from gatac._progress import tqdm
@@ -1179,7 +1089,6 @@ def make_matrix(
 
     start_time = time.time()
 
-    # Per file: the output rows of its cells and their peak counts
     parts = []
     with async_memory_pool():
         peaks = _peak_keys(peaks_df, chroms)
@@ -1193,7 +1102,6 @@ def make_matrix(
             if len(barcodes_for_file) == 0:
                 continue
 
-            # Log progress if verbose="log"
             if verbose == "log":
                 elapsed = time.time() - start_time
                 if file_idx > 0:
@@ -1208,7 +1116,6 @@ def make_matrix(
 
             logger.debug(f"Processing {parquet_file.name}: {len(barcodes_for_file):,} barcodes")
 
-            # The file's cells in matrix order
             cells = sorted(barcodes_for_file, key=barcode_to_idx.__getitem__)
             row_nnz, cols, data = _count_file_peaks(
                 FragmentFile(parquet_file),
@@ -1221,7 +1128,6 @@ def make_matrix(
             )
             if len(cols) > 0:
                 rows = np.fromiter((barcode_to_idx[b] for b in cells), dtype=np.int64, count=len(cells))
-                # cells without a count here, as all of a list's cells are in other files
                 seen = row_nnz > 0
                 parts.append((rows[seen], row_nnz[seen], cols, data))
         del peaks
@@ -1234,22 +1140,18 @@ def make_matrix(
     if n_cells * n_peaks > 0:
         logger.info(f"Sparsity: {100 * (1 - count_matrix.nnz / (n_cells * n_peaks)):.2f}%")
 
-    # Create peak names (vectorized)
     peak_names = (
         peaks_df["chrom"].astype(str) + ":" + peaks_df["start"].astype(str) + "-" + peaks_df["end"].astype(str)
     ).tolist()
 
     if inplace:
-        # Replace .X with peak matrix (not recommended)
         adata.X = count_matrix
-        # Update var to match peaks
         adata.var = pd.DataFrame(index=peak_names)
         for col in peaks_df.columns:
             if col not in ["chrom", "start", "end"]:
                 adata.var[col] = peaks_df[col].values
         return None
     else:
-        # Create new AnnData
         var_df = pd.DataFrame(index=peak_names)
         for col in peaks_df.columns:
             if col not in ["chrom", "start", "end"]:
@@ -1257,7 +1159,6 @@ def make_matrix(
 
         new_adata = AD(
             X=count_matrix,
-            # the AnnData annotation omits the Dataset2D obs of a lazy AnnData, accepted at runtime
             obs=adata.obs.copy(),  # type: ignore[arg-type]
             var=var_df,
         )

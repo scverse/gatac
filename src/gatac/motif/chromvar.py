@@ -28,14 +28,8 @@ from .motif import DNAMotif, _encode_sequences_batch
 
 logger = logging.getLogger(__name__)
 
-# CuPy memory pools for efficient memory management
 mempool = cp.get_default_memory_pool()
 pinned_mempool = cp.get_default_pinned_memory_pool()
-
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
 
 
 def scipy_to_cupy_sparse(sparse_matrix: scipy_csr_matrix) -> cupy_sparse.csr_matrix:
@@ -60,18 +54,15 @@ def scipy_to_cupy_sparse(sparse_matrix: scipy_csr_matrix) -> cupy_sparse.csr_mat
     if not isinstance(sparse_matrix, scipy_csr_matrix):
         raise ValueError("Input matrix must be a SciPy CSR matrix")
 
-    # Get the CSR components of the SciPy sparse matrix
     data = sparse_matrix.data.astype(np.float32)
     indices = sparse_matrix.indices
     indptr = sparse_matrix.indptr
     shape = sparse_matrix.shape
 
-    # Convert the components to CuPy arrays
     data_cp = cp.array(data)
     indices_cp = cp.array(indices)
     indptr_cp = cp.array(indptr)
 
-    # Create a CuPy CSR matrix with these components
     cupy_sparse_matrix = cupy_sparse.csr_matrix((data_cp, indices_cp, indptr_cp), shape=shape)
     return cupy_sparse_matrix
 
@@ -108,14 +99,12 @@ def _compute_gc_content_gpu(
     """
     n_peaks = len(peak_regions)
 
-    # --- 1. Fetch all sequences (CPU / I/O bound) ---
     with Fasta(genome_fasta) as genome:
         sequences = [s.upper() for s in genome.fetch(peak_regions, one_based=coordinate_system == "1-based")]
 
     lengths = np.array([len(s) for s in sequences], dtype=np.int32)
     gc_content = np.zeros(n_peaks, dtype=np.float32)
 
-    # --- 2. GPU-vectorised GC counting in batches ---
     for batch_start in range(0, n_peaks, batch_size):
         batch_end = min(batch_start + batch_size, n_peaks)
         batch_seqs = sequences[batch_start:batch_end]
@@ -125,14 +114,12 @@ def _compute_gc_content_gpu(
         if max_len == 0:
             continue
 
-        # Encode: pad sequences into a (batch, max_len) uint8 matrix
         seq_array = np.zeros((len(batch_seqs), max_len), dtype=np.uint8)
         for i, seq in enumerate(batch_seqs):
             n = len(seq)
             if n > 0:
                 seq_array[i, :n] = np.frombuffer(seq.encode(), dtype=np.uint8)
 
-        # Transfer to GPU and count G (71) and C (67) in parallel
         seq_gpu = cp.asarray(seq_array)
         gc_mask = (seq_gpu == 71) | (seq_gpu == 67)
         gc_counts = gc_mask.sum(axis=1).astype(cp.float32)
@@ -189,12 +176,10 @@ def compute_peak_bias(
     peak_regions = list(adata.var_names)
     n_peaks = len(peak_regions)
 
-    # GC content: GPU-accelerated batch computation
     if add_gc_content:
         adata.var["gc_content"] = _compute_gc_content_gpu(peak_regions, genome_fasta)
         logger.info("Added 'gc_content' to adata.var")
 
-    # CpG density: sequential (requires per-sequence string scan)
     if add_cpg_density:
         cpg_density = np.zeros(n_peaks, dtype=np.float32)
         with Fasta(genome_fasta) as genome:
@@ -204,11 +189,6 @@ def compute_peak_bias(
             cpg_density[i] = seq.count("CG") / len(seq) if len(seq) > 0 else 0.0
         adata.var["cpg_density"] = cpg_density
         logger.info("Added 'cpg_density' to adata.var")
-
-
-# =============================================================================
-# Background Peak Sampling
-# =============================================================================
 
 
 def _chromvar_binning(
@@ -244,20 +224,15 @@ def _chromvar_binning(
     from scipy.spatial.distance import cdist
     from scipy.stats import norm
 
-    # Create bins
     bins1 = np.linspace(np.min(trans_norm_mat[:, 0]), np.max(trans_norm_mat[:, 0]), bs)
     bins2 = np.linspace(np.min(trans_norm_mat[:, 1]), np.max(trans_norm_mat[:, 1]), bs)
 
-    # Create bin_data
     bin_data = np.array(np.meshgrid(bins1, bins2)).T.reshape(-1, 2)
 
-    # Calculate Euclidean distances between bins
     bin_dist = cdist(bin_data, bin_data, "euclidean")
 
-    # Calculate probabilities using Gaussian kernel
     bin_p = norm.pdf(bin_dist, 0, w)
 
-    # Find nearest bin for each peak using cuML (GPU)
     try:
         from cuml.neighbors import NearestNeighbors
 
@@ -273,12 +248,10 @@ def _chromvar_binning(
         distance = cdist(trans_norm_mat, bin_data)
         bin_membership = np.argmin(distance, axis=1)
 
-    # Calculate bin density
     unique, counts = np.unique(bin_membership, return_counts=True)
     bin_density = np.zeros(bs**2)
     bin_density[unique] = counts
 
-    # Sample background peaks
     background_peaks = _bg_sample_helper(bin_membership, bin_p, bin_density, niterations, random_state=random_state)
 
     return background_peaks
@@ -321,12 +294,11 @@ def _bg_sample_helper(
 
     for i in trange(len(bin_density), desc="Sampling background peaks"):
         ix = np.where(bin_membership == i)[0]
-        if len(ix) == 0:  # Skip if no members in bin
+        if len(ix) == 0:
             continue
         p_tmp = bin_p[i, :]
         p = (p_tmp / bin_density)[bin_membership]
         p /= p.sum()
-        # Sampling with replacement according to probabilities
         sampled_indices = rng.choice(np.arange(len(p)), size=niterations * len(ix), replace=True, p=p)
         out[ix, :] = sampled_indices.reshape((len(ix), niterations))
 
@@ -400,15 +372,12 @@ def sample_bg_peaks(
     >>> ga.motif.sample_bg_peaks(peak_adata, method="knn", genome_fasta="genome.fa")
     >>> peak_adata.varm["bg_peaks"]  # Background indices
     """
-    # Compute reads per peak (log10 transformed)
-    # adata.X is typed as the union of every anndata storage type
     reads_per_peak = np.asarray(adata.X.sum(axis=0)).flatten()  # type: ignore[union-attr]
     if np.min(reads_per_peak) <= 0:
         raise ValueError("Some peaks have no reads. Filter peaks before sampling.")
     reads_per_peak = np.log10(reads_per_peak)
     adata.var["reads_per_peak"] = reads_per_peak
 
-    # Auto-compute missing bias columns that can be derived from the genome
     if "gc_content" in bg_columns and "gc_content" not in adata.var.columns:
         if genome_fasta is None:
             raise ValueError(
@@ -419,7 +388,6 @@ def sample_bg_peaks(
         logger.info("'gc_content' not found in adata.var — computing automatically...")
         adata.var["gc_content"] = _compute_gc_content_gpu(list(adata.var_names), genome_fasta)
 
-    # Prepare bias matrix
     if len(bg_columns) > 0:
         bias_matrix = np.asarray(adata.var[list(bg_columns)].values, dtype=np.float64)
         trans_norm_mat = normalize_bias_matrix(bias_matrix)
@@ -429,7 +397,6 @@ def sample_bg_peaks(
     logger.info(f"Sampling background peaks using method '{method}'...")
 
     if method == "knn":
-        # GPU-accelerated k-NN using cuML
         try:
             logger.info("Using cuML for k-NN background sampling...")
             knn_idx = compute_bias_knn_indices(
@@ -445,7 +412,6 @@ def sample_bg_peaks(
             ) from e
 
     elif method == "chromvar":
-        # Original chromVAR binning method
         if trans_norm_mat.shape[1] != 2:
             raise ValueError(
                 "chromVAR method requires exactly 2 bias features. "
@@ -461,14 +427,8 @@ def sample_bg_peaks(
     else:
         raise ValueError(f"Unknown method: {method}")
 
-    # Store in adata
     adata.varm["bg_peaks"] = knn_idx.astype(np.int32)
     logger.info(f"Sampled {n_iterations} background peaks for {adata.n_vars} peaks. Stored in adata.varm['bg_peaks']")
-
-
-# =============================================================================
-# Motif Scanning
-# =============================================================================
 
 
 def scan(
@@ -558,19 +518,17 @@ def scan(
     n_peaks = len(peak_regions)
     n_motifs = len(motifs)
 
-    # Fetch all sequences first (on CPU)
     logger.info("Fetching sequences from genome...")
     if coordinate_system not in ("0-based", "1-based"):
         raise ValueError(f"Unknown coordinate_system: {coordinate_system}")
     with Fasta(genome_fasta) as genome:
         sequences = genome.fetch(peak_regions, one_based=coordinate_system == "1-based")
 
-    # Resolve background probabilities
     if isinstance(bg, str):
         if bg == "even":
             bg_probs = (0.25, 0.25, 0.25, 0.25)
         elif bg == "subject":
-            # Compute bg from extracted sequences (matches R/motifmatchr default)
+            # QUIRK(motifmatchr): "subject" derives background frequencies from the extracted sequences.
             counts = np.zeros(4, dtype=np.int64)
             for seq in sequences:
                 seq_upper = seq.upper()
@@ -591,7 +549,6 @@ def scan(
     else:
         bg_probs = bg
 
-    # Precompute thresholds and PWM list (these stay on CPU)
     logger.info("Computing score thresholds...")
     bg_probs_np = np.array(bg_probs, dtype=np.float64)
     pwm_list = []
@@ -604,7 +561,6 @@ def scan(
 
     thresholds = np.array(threshold_list, dtype=np.float32)
 
-    # Process peaks in batches to avoid GPU OOM
     n_batches = (n_peaks + peak_batch_size - 1) // peak_batch_size
     logger.info(f"Scanning motifs on GPU in {n_batches} batch(es) of {peak_batch_size} peaks...")
 
@@ -615,7 +571,6 @@ def scan(
         batch_end = min(batch_start + peak_batch_size, n_peaks)
         batch_seqs = sequences[batch_start:batch_end]
 
-        # Encode batch sequences
         encoded_seqs, seq_lengths = _encode_sequences_batch(batch_seqs)
 
         if check_rc:
@@ -623,7 +578,6 @@ def scan(
         else:
             rc_seqs = None
 
-        # Scan this batch
         batch_matches = _scan_motifs_batch_gpu(
             encoded_seqs,
             seq_lengths,
@@ -631,24 +585,19 @@ def scan(
             thresholds,
             rc_seqs=rc_seqs,
             motif_batch_size=16,
-            show_progress=(n_batches == 1),  # Only show inner progress if single batch
+            show_progress=(n_batches == 1),
         )
 
-        # batch_matches has shape (n_motifs, batch_size) - transpose for peaks × motifs
-        all_matches.append(batch_matches.T)  # Now (batch_size, n_motifs)
+        all_matches.append(batch_matches.T)
 
-        # Free GPU memory
         del encoded_seqs, seq_lengths, rc_seqs
         mempool.free_all_blocks()
         pinned_mempool.free_all_blocks()
 
-    # Concatenate all batches
-    motif_matches_array = np.vstack(all_matches)  # (n_peaks, n_motifs)
+    motif_matches_array = np.vstack(all_matches)
 
-    # Convert to sparse matrix
     motif_match_matrix = sp.csr_matrix(motif_matches_array, dtype=bool)
 
-    # Store in adata
     adata.varm[key_added] = motif_match_matrix
     adata.uns["motif_name"] = np.array([m.name if m.name is not None else m.id for m in motifs])
 
@@ -658,38 +607,10 @@ def scan(
         f"Stored in adata.varm['{key_added}']"
     )
 
-    # Cleanup GPU memory
     mempool.free_all_blocks()
     pinned_mempool.free_all_blocks()
 
 
-# =============================================================================
-# Custom CUDA Kernels for chromVAR
-# =============================================================================
-#
-# Memory analysis (compared to original CPU Welford implementation):
-#
-# ORIGINAL per cell batch:
-#   - bg_mean, bg_m2: 2 × (n_cells_chunk × n_motifs_chunk) × 8 bytes on CPU
-#   - bg_dev_iter: (n_cells_chunk × n_motifs_chunk) × 4 bytes on GPU
-#   - GPU→CPU transfer: n_bg_peaks × (n_cells_chunk × n_motifs_chunk) × 4 bytes
-#
-# OPTIMIZED per cell batch:
-#   - bg_mean_gpu, bg_m2_gpu: 2 × (n_cells_chunk × n_motifs_chunk) × 8 bytes on GPU
-#   - bg_dev_iter: (n_cells_chunk × n_motifs_chunk) × 4 bytes on GPU (reused)
-#   - bg_peaks_gpu: (n_peaks × n_bg_peaks) × 4 bytes on GPU (one-time transfer)
-#   - GPU→CPU transfer: 3 × (n_cells_chunk × n_motifs_chunk) × 4 bytes (final only)
-#
-# Net GPU memory delta: +16 bytes per element for Welford accumulators (float64)
-#                       +bg_peaks array (typically small: ~peaks × 50 × 4 bytes)
-# Net transfer reduction: ~50× fewer GPU→CPU transfers (n_bg_peaks → 1)
-#
-# The additional GPU memory for Welford accumulators is minimal compared to
-# the count matrix and motif match matrix already on GPU.
-# =============================================================================
-
-# Fused deviation kernel: computes (observed - expected) / expected in one pass
-# Memory: reads observed, var_match, exp_obs; writes to out (no intermediates)
 _fused_deviation_kernel = cp.ElementwiseKernel(
     "float32 observed, float32 var_match, float32 exp_obs",
     "float32 out",
@@ -700,9 +621,6 @@ _fused_deviation_kernel = cp.ElementwiseKernel(
     "fused_deviation_kernel",
 )
 
-# Welford online update kernel: updates mean and M2 in-place on GPU
-# Memory: same as CPU version but avoids GPU→CPU transfer
-# Note: CUDA uses 'double' not 'float64'
 _welford_update_kernel = cp.ElementwiseKernel(
     "float32 new_value, float64 count",
     "float64 mean, float64 m2",
@@ -715,8 +633,6 @@ _welford_update_kernel = cp.ElementwiseKernel(
     "welford_update_kernel",
 )
 
-# Z-score normalization kernel: (obs - mean) / std with NaN handling
-# Memory: reads obs_dev, mean, std; writes to out (in-place capable)
 _zscore_kernel = cp.ElementwiseKernel(
     "float32 obs_dev, float32 bg_mean, float32 bg_std",
     "float32 out",
@@ -730,14 +646,10 @@ _zscore_kernel = cp.ElementwiseKernel(
     "zscore_kernel",
 )
 
-# Batched Welford update kernel: processes multiple samples at once
-# Updates mean and m2 for a batch of new values using parallel algorithm
 _welford_batch_finalize_kernel = cp.ElementwiseKernel(
     "float64 batch_mean, float64 batch_m2, float64 batch_count, float64 total_count",
     "float64 mean, float64 m2",
     """
-    // Parallel algorithm for combining Welford statistics
-    // See: https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
     double delta = batch_mean - mean;
     double new_count = total_count;
     double old_count = new_count - batch_count;
@@ -746,11 +658,6 @@ _welford_batch_finalize_kernel = cp.ElementwiseKernel(
     """,
     "welford_batch_finalize_kernel",
 )
-
-
-# =============================================================================
-# chromVAR Deviation Computation
-# =============================================================================
 
 
 def _compute_deviations(
@@ -778,26 +685,19 @@ def _compute_deviations(
     cp.ndarray
         Deviation scores (n_cells, n_motifs)
     """
-    # Observed counts: cells × motifs (sparse @ sparse = dense for small result)
     observed = count @ motif_match
 
-    # Expected counts: (n_cells, 1) @ ((1, n_peaks) @ (n_peaks, n_motifs))
-    # Compute inner product first to keep operations sparse
-    var_match = expectation_var @ motif_match  # (1, n_motifs) - small, can be dense
+    var_match = expectation_var @ motif_match
 
-    # Convert to dense only if needed
     if cupy_sparse.issparse(observed):
         observed = observed.toarray()
     if cupy_sparse.issparse(var_match):
         var_match = var_match.toarray()
 
-    # Use fused kernel to compute deviation in one pass
-    # This avoids creating intermediate 'expected' array
-    # Broadcast var_match (1, n_motifs) across cells
     out = _fused_deviation_kernel(
         observed.astype(cp.float32),
-        var_match.astype(cp.float32),  # broadcasts to (n_cells, n_motifs)
-        expectation_obs.astype(cp.float32),  # broadcasts to (n_cells, n_motifs)
+        var_match.astype(cp.float32),
+        expectation_obs.astype(cp.float32),
     )
 
     return out
@@ -882,7 +782,6 @@ def compute_deviations(
     >>> ga.motif.compute_deviations(peak_adata)
     >>> peak_adata.obsm["chromvar"]  # DataFrame (cells × motifs)
     """
-    # Validate inputs
     if "bg_peaks" not in adata.varm:
         raise ValueError("Cannot find 'bg_peaks' in adata.varm. Please run sample_bg_peaks() first.")
 
@@ -908,11 +807,8 @@ def compute_deviations(
         )
     motif_match = adata.varm["motif_match"]
     if motif_batch_size < 0:
-        # Default to processing 100 motifs at a time to reduce memory
         motif_batch_size = min(100, motif_match.shape[1])
     motif_batch_size = max(1, motif_batch_size)
-    # row chunks are whole numbers of cell batches: each cell batch is computed as
-    # in memory, whichever way the matrix is read
     rows_per_chunk = batch_size * max(1, -(-rows_per_chunk // batch_size))
 
     logger.info("Computing chromVAR deviations on GPU...")
@@ -926,7 +822,7 @@ def compute_deviations(
 
         col_sums = cp.zeros(n_vars, cp.float64)
         expectation_obs = np.empty((n_obs, 1), np.float32)
-        for a, b, data, indices, indptr in chunks():  # the statistics pass
+        for a, b, data, indices, indptr in chunks():
             vals = data.astype(cp.float64)
             col_sums += cp.bincount(indices, weights=vals, minlength=n_vars)
             cum = cp.concatenate([cp.zeros(1, cp.float64), cp.cumsum(vals)])
@@ -942,7 +838,6 @@ def compute_deviations(
                 b = min(a + rows_per_chunk, n_obs)
                 yield a, b, X[a:b], None, None
 
-        # adata.X is typed as the union of every anndata storage type
         expectation_var = cp.asarray(X.sum(0), dtype=cp.float32).reshape((1, n_vars))  # type: ignore[union-attr]
         expectation_obs = np.asarray(X.sum(1), dtype=np.float32).reshape((n_obs, 1))  # type: ignore[union-attr]
     expectation_var /= expectation_var.sum()
@@ -953,17 +848,13 @@ def compute_deviations(
     motif_batches = list(range(0, n_motifs, motif_batch_size))
     dev = np.empty((n_obs, n_motifs), dtype=np.float32)
 
-    # one pass over the cells: each row chunk is read once and processed for
-    # every motif batch and background iteration
     for a, b, data, indices, indptr in tqdm(chunks(), total=-(-n_obs // rows_per_chunk), desc="Processing cell chunks"):
         for motif_start in motif_batches:
             motif_end = min(motif_start + motif_batch_size, n_motifs)
             motif_match_chunk = motif_match[:, motif_start:motif_end]
             n_motifs_chunk = motif_end - motif_start
             if sp.issparse(motif_match_chunk):
-                # scipy-stubs narrow issparse to SparseABC, which declares no methods
                 motif_match_gpu = scipy_to_cupy_sparse(motif_match_chunk.tocsr())  # type: ignore[attr-defined]
-                # dense for efficient background indexing (n_peaks × n_motifs_chunk float32)
                 motif_match_dense = motif_match_gpu.toarray().astype(cp.float32)
             else:
                 motif_match_gpu = cp.asarray(motif_match_chunk, dtype=cp.float32)
@@ -983,15 +874,11 @@ def compute_deviations(
                     expectation_var,
                 )
 
-                # GPU-side Welford accumulation for background deviations
                 bg_mean_gpu = cp.zeros((n_cells_chunk, n_motifs_chunk), dtype=cp.float64)
                 bg_m2_gpu = cp.zeros((n_cells_chunk, n_motifs_chunk), dtype=cp.float64)
                 for bg_iter in range(n_bg_peaks):
                     bg_peak_idx = bg_peaks_gpu[:, bg_iter]
 
-                    # As in chromVAR, every motif peak i is replaced by its
-                    # background peak bg[i]: X[:, bg] @ M equals X @ S, where row q
-                    # of S sums the match rows of the peaks whose background is q
                     bg_motif_match.fill(0)
                     cp.add.at(bg_motif_match, bg_peak_idx, motif_match_dense)
 
@@ -1004,7 +891,7 @@ def compute_deviations(
                     )
                     _welford_update_kernel(bg_dev_iter, cp.float64(bg_iter + 1), bg_mean_gpu, bg_m2_gpu)
 
-                # Z-score with the sample standard deviation over iterations, as R's sd()
+                # QUIRK(R / chromVAR): z-score uses sample standard deviation (ddof=1), matching R's sd().
                 mean_bg = bg_mean_gpu.astype(cp.float32)
                 std_bg = cp.sqrt(bg_m2_gpu / max(n_bg_peaks - 1, 1)).astype(cp.float32)
                 dev[cell_start:cell_end, motif_start:motif_end] = cp.asnumpy(
@@ -1028,7 +915,6 @@ def compute_deviations(
         logger.info(f"Computed chromVAR deviations: {dev.shape}. Stored in adata.obsm['{key_added}']")
 
     if return_adata:
-        # AnnData() also takes the Dataset2D obs of a lazy AnnData, which the annotation omits
         dev_adata = AnnData(dev.astype(np.float32, copy=False), obs=adata.obs.copy())  # type: ignore[arg-type]
         dev_adata.var_names = motif_names
         return dev_adata
@@ -1045,7 +931,6 @@ def _cell_batch(data, indices, indptr, r0: int, r1: int, n_cols: int) -> cupy_sp
     if indices is None:
         X = data[r0:r1]
         if sp.issparse(X):
-            # scipy-stubs narrow issparse to SparseABC, which declares no methods
             return scipy_to_cupy_sparse(X.tocsr())  # type: ignore[attr-defined]
         return cp.asarray(X, dtype=cp.float32)
     lo, hi = int(indptr[r0]), int(indptr[r1])
@@ -1057,11 +942,6 @@ def _cell_batch(data, indices, indptr, r0: int, r1: int, n_cols: int) -> cupy_sp
         ),
         shape=(r1 - r0, n_cols),
     )
-
-
-# =============================================================================
-# Full chromVAR Pipeline
-# =============================================================================
 
 
 def chromvar(
