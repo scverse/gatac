@@ -31,13 +31,10 @@ _DTYPES = {
     np.dtype(np.float32): "float",
 }
 
-# One warp per row; ``indptr`` is the whole matrix's, ``base`` the index of the
-# chunk's first entry in it, ``r0`` the chunk's first row.
 _SOURCE = r"""
 template <typename T>
 __device__ __forceinline__ float val(const T* data, long long j) { return (float)data[j]; }
 
-// y[r0 + i] = sum_j data[j] * x[indices[j]]
 template <typename T>
 __global__ void gather(const T* __restrict__ data, const int* __restrict__ indices,
                        const long long* __restrict__ indptr, long long base, int r0,
@@ -53,7 +50,6 @@ __global__ void gather(const T* __restrict__ data, const int* __restrict__ indic
     if (lane == 0) y[r0 + warp] = (float)acc;
 }
 
-// y[r0 + i] = sum_j (data[j] * w[indices[j]])^2
 template <typename T>
 __global__ void row_sq(const T* __restrict__ data, const int* __restrict__ indices,
                        const long long* __restrict__ indptr, long long base, int r0,
@@ -71,7 +67,6 @@ __global__ void row_sq(const T* __restrict__ data, const int* __restrict__ indic
     if (lane == 0) y[r0 + warp] = (float)acc;
 }
 
-// out[indices[j]] += data[j] * z[r0 + i]
 template <typename T>
 __global__ void scatter(const T* __restrict__ data, const int* __restrict__ indices,
                         const long long* __restrict__ indptr, long long base, int r0,
@@ -103,7 +98,7 @@ class _Chunk:
 
     def __init__(self, r0, r1, e0, e1):
         self.r0, self.r1, self.e0, self.e1 = r0, r1, e0, e1
-        self.data = self.indices = None  # device arrays while resident
+        self.data = self.indices = None
 
 
 class StreamedCounts:
@@ -123,7 +118,7 @@ class StreamedCounts:
     """
 
     def __init__(self, X: sp.csr_matrix, chunk_size: int, memory_fraction: float = 0.5) -> None:
-        if hasattr(X, "get"):  # a CuPy sparse matrix
+        if hasattr(X, "get"):
             X = X.get()
         X = X.tocsr()
         data = X.data if X.data.dtype in _DTYPES else X.data.astype(np.float32)
@@ -183,8 +178,6 @@ class StreamedCounts:
         self._buffers: list = []
         self._stream = None
         if self._streamed:
-            # Page-lock the streamed part of the host arrays in place, once,
-            # and stage it through two device buffers.
             e0, e1 = self._streamed[0].e0, self._streamed[-1].e1
             for arr in (data, indices):
                 part = arr[e0:e1]
@@ -213,15 +206,12 @@ class StreamedCounts:
     def __del__(self):
         try:
             self.close()
-        except Exception:  # noqa: BLE001 - __del__ must not raise
+        except Exception:  # noqa: BLE001
             pass
-
-    # -- chunk iteration -------------------------------------------------------
 
     def _copy(self, c: _Chunk, slot: int):
         d, i = self._buffers[slot]
         n = c.e1 - c.e0
-        # Only streamed chunks are copied, and those create the stream
         assert self._stream is not None
         with self._stream:
             d[:n].set(self._data[c.e0 : c.e1], stream=self._stream)
@@ -243,9 +233,6 @@ class StreamedCounts:
                 yield c, c.data, c.indices
                 continue
             chunk, d, i, ev = pending
-            # The compute stream waits for this chunk's copy. The next chunk
-            # goes to the other buffer, once the kernels queued so far (those
-            # of the chunk that last used that buffer) are done.
             compute = cp.cuda.get_current_stream()
             compute.wait_event(ev)
             nxt = next(streamed, None)
@@ -264,8 +251,6 @@ class StreamedCounts:
         _kernel(name, self.dtype)(
             (grid,), (block,), (d, i, self.indptr, np.int64(c.e0), np.int32(c.r0), np.int32(n), *args)
         )
-
-    # -- products --------------------------------------------------------------
 
     def dot(self, x: cp.ndarray) -> cp.ndarray:
         """``X @ x`` for a vector over the columns."""

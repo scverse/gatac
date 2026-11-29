@@ -60,13 +60,6 @@ logger = logging.getLogger(__name__)
 __all__ = ["spectral"]
 
 
-# ---------------------------------------------------------------------------
-# CUDA kernels – avoid materialising O(nnz) index arrays
-#
-# _scale_rows_kernel, _row_norms_sq_kernel, _launch_1d, _to_gpu_csr and
-# _PinnedChunk now live in gatac.dr._gpu, shared with gatac.dr.lsi.
-# ---------------------------------------------------------------------------
-
 _idf_l2_normalize_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
@@ -77,7 +70,6 @@ _idf_l2_normalize_kernel = cp.RawKernel(
             int start = indptr[row];
             int end   = indptr[row + 1];
 
-            // Pass 1: apply IDF weights and accumulate squared L2 norm
             float norm_sq = 0.0f;
             for (int j = start; j < end; j++) {
                 float val = data[j] * idf[indices[j]];
@@ -85,7 +77,6 @@ _idf_l2_normalize_kernel = cp.RawKernel(
                 norm_sq  += val * val;
             }
 
-            // Pass 2: L2 normalize (rsqrtf = fast reciprocal sqrt)
             float inv_norm = (norm_sq > 0.0f) ? rsqrtf(norm_sq) : 0.0f;
             for (int j = start; j < end; j++) {
                 data[j] *= inv_norm;
@@ -97,11 +88,6 @@ _idf_l2_normalize_kernel = cp.RawKernel(
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
 def _idf_gpu(X_csr: cusp.csr_matrix) -> cp.ndarray:
     """
     Compute IDF weights on GPU without copying the matrix.
@@ -111,8 +97,6 @@ def _idf_gpu(X_csr: cusp.csr_matrix) -> cp.ndarray:
     """
     n, n_features = X_csr.shape
 
-    # In a valid CSR each (row, col) pair appears at most once, so
-    # bincount(indices) == document-frequency per column.
     df = bincount(X_csr.indices, minlength=n_features).astype(cp.float32)
 
     if cp.all(df == df[0]):
@@ -135,14 +119,11 @@ def _normalize_rows_inplace(X: cusp.csr_matrix, weights: cp.ndarray) -> None:
     """
     n_rows = X.shape[0]
 
-    # Convert only the data array to float32; keep indices/indptr as-is.
     X.data = X.data.astype(cp.float32, copy=False)
     weights = weights.astype(cp.float32, copy=False)
 
-    # Feature weighting (in-place on the data array)
     X.data *= weights[X.indices]
 
-    # Row norms via CUDA kernel — no temporary squared-data matrix
     norms_sq = cp.empty(n_rows, dtype=cp.float32)
     indptr32 = X.indptr.astype(cp.int32, copy=False)
     _launch_1d(
@@ -158,7 +139,6 @@ def _normalize_rows_inplace(X: cusp.csr_matrix, weights: cp.ndarray) -> None:
     del norms_sq
     norms = cp.where(norms == 0, cp.float32(1.0), norms)
 
-    # Row scaling via CUDA kernel — no O(nnz) row_idx array
     inv_norms = (cp.float32(1.0) / norms).astype(cp.float32)
     del norms
     _launch_1d(
@@ -169,11 +149,6 @@ def _normalize_rows_inplace(X: cusp.csr_matrix, weights: cp.ndarray) -> None:
         inv_norms,
         np.int32(n_rows),
     )
-
-
-# ---------------------------------------------------------------------------
-# Full-GPU spectral (memory-optimised)
-# ---------------------------------------------------------------------------
 
 
 def _spectral_mf(
@@ -217,10 +192,8 @@ def _spectral_mf(
         def dot(A, v):
             return A.dot(v)
 
-    # Column sums of the normalized matrix
     col_sum = dot(XT, cp.ones(n_cells, dtype=cp.float32))
 
-    # Degree vector: d_i = (X @ col_sum)_i - 1   (== Σ_{j≠i} cos(x_i, x_j))
     degree = dot(X, col_sum) - cp.float32(1.0)
 
     n_zero = int(cp.sum(degree <= 0))
@@ -236,7 +209,6 @@ def _spectral_mf(
 
     degree_inv = (cp.float32(1.0) / degree).astype(cp.float32)
 
-    # Scale each row by sqrt(D^{-1}) via kernel — no O(nnz) row_idx array
     sqrt_dinv = cp.sqrt(degree_inv).astype(cp.float32)
     indptr32 = X.indptr.astype(cp.int32, copy=False)
     _launch_1d(
@@ -248,11 +220,9 @@ def _spectral_mf(
         np.int32(n_cells),
     )
     if deterministic:
-        # Xᵀ was materialised before the scaling; scale its columns to match
         XT.data *= sqrt_dinv[XT.indices]
     del sqrt_dinv
 
-    # Linear operator: A v = X (Xᵀ v) − D⁻¹ v
     def matvec(v):
         shp = v.shape
         y = dot(X, dot(XT, v.ravel())) - degree_inv * v.ravel()
@@ -273,22 +243,6 @@ def _spectral_mf(
     return evals[ix], evecs[:, ix]
 
 
-# ---------------------------------------------------------------------------
-# Chunked spectral — the count matrix streamed as it is, normalized on vectors
-# ---------------------------------------------------------------------------
-#
-# With C the raw count matrix, w the IDF weights and r_i the norm of row i of
-# C diag(w), the normalized rows are x_i = c_i w / r_i, and with the degrees
-# d_i = x_i . sum_k x_k - 1 the scaled matrix is Y = diag(a) C diag(w),
-# a_i = 1 / (r_i sqrt(d_i)). Every normalization is a row or column scaling,
-# so it is applied to the vectors and C is used unchanged:
-#
-#     Y u = a * C (w * u)        Yt v = w * Ct (a * v)
-#     A v = a * C (w^2 * Ct (a * v)) - v / d
-#
-# so the matrix is never rewritten, on the host or the GPU.
-
-
 def _spectral_chunked(
     X_cpu: sp.csr_matrix | StreamedCounts,
     n_comps: int,
@@ -306,7 +260,6 @@ def _spectral_chunked(
     n_cells, n_features = X_cpu.shape
     C = StreamedCounts(X_cpu, chunk_size) if sp.issparse(X_cpu) else X_cpu
     try:
-        # ---- IDF weights: from the column entry counts, or caller-supplied ----
         if feature_weights is not None:
             w = cp.asarray(feature_weights, dtype=cp.float32)
         else:
@@ -319,7 +272,6 @@ def _spectral_chunked(
                 w = cp.log(cp.float32(n_cells) / df).astype(cp.float32)
         logger.info("IDF weights computed.")
 
-        # ---- L2 row norms of C diag(w), column sums and degrees ----
         r = cp.sqrt(C.row_sq_norms(w))
         rinv = (cp.float32(1.0) / cp.where(r == 0, cp.float32(1.0), r)).astype(cp.float32)
         del r
@@ -335,7 +287,6 @@ def _spectral_chunked(
         w2 = (w * w).astype(cp.float32)
         del rinv, col_sum, degree
 
-        # ---- eigsh over A v = a * C (w^2 * Ct (a * v)) - v / d ----
         def matvec(v):
             shp = v.shape
             vf = v.ravel()
@@ -345,7 +296,6 @@ def _spectral_chunked(
         A = cusla.LinearOperator(shape=(n_cells, n_cells), matvec=matvec, dtype=cp.float32)
         rng = cp.random.RandomState(seed=random_state)
         v0 = rng.rand(n_cells).astype(cp.float32)
-        # Larger Krylov subspace -> fewer matvec calls (each a pass over the matrix).
         ncv = min(n_cells - 1, max(4 * n_comps + 1, n_comps + 60))
         logger.info(f"Starting eigsh (chunked matvec, ncv={ncv}) ...")
         evals, evecs = cusla.eigsh(A, k=n_comps, ncv=ncv, which="LM", v0=v0)
@@ -354,11 +304,6 @@ def _spectral_chunked(
 
     ix = cp.argsort(evals)[::-1]
     return evals[ix], evecs[:, ix]
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 
 def spectral(
@@ -490,7 +435,6 @@ def spectral(
             "view.to_memory() first"
         )
 
-    # ---- Resolve feature mask ----
     if isinstance(features, str):
         if features in adata.var.columns:
             feat_mask = adata.var[features].to_numpy().astype(bool)
@@ -503,26 +447,21 @@ def spectral(
     else:
         feat_mask = None
 
-    # ---- Extract sparse matrix (stays on CPU until needed) ----
     if backed:
-        # read from the file onto the GPU below; the features are selected while reading
         X = None
         n = adata.n_obs
         m = adata.n_vars if feat_mask is None else int(feat_mask.sum())
     else:
-        # adata.X is typed as the union of every anndata storage type
         X = adata.X
         if feat_mask is not None:
             X = X[:, feat_mask]  # type: ignore[index]
         n, m = X.shape  # type: ignore[union-attr]
 
-    # ---- Clamp n_comps ----
     max_comps = min(n - 1, m - 1)
     if n_comps > max_comps:
         logger.warning(f"Requested n_comps={n_comps} exceeds matrix rank; clamping to {max_comps}.")
         n_comps = max_comps
 
-    # ---- Set chunk_size if number of cells exceeds 100k ----
     if n > 100_000 and chunk_size is None:
         chunk_size = 50_000
         logger.info(
@@ -530,13 +469,9 @@ def spectral(
             f"automatically enabling chunked processing with chunk_size={chunk_size:,}."
         )
 
-    # ---- Dispatch to chunked or full-GPU path ----
     if chunk_size is not None:
-        # ---- Chunked path: data stays on CPU, chunks stream to GPU ----
         X_cpu = X if not backed else open_counts(adata, features=feat_mask, chunk_size=chunk_size)
 
-        # Pre-slice feature_weights if provided; IDF otherwise computed on GPU
-        # inside _spectral_chunked from the column entry counts.
         fw = None
         if feature_weights is not None:
             fw = np.asarray(feature_weights, dtype=np.float32)
@@ -544,7 +479,7 @@ def spectral(
                 fw = fw[feat_mask]
 
         evals, evecs = _spectral_chunked(
-            X_cpu,  # type: ignore[arg-type]  # in memory, X keeps the adata.X union type
+            X_cpu,  # type: ignore[arg-type]
             n_comps,
             random_state,
             fw,
@@ -552,11 +487,8 @@ def spectral(
         )
         del X_cpu
     else:
-        # ---- Full-GPU path (memory-optimised) ----
         X_gpu = gpu_csr(adata, features=feat_mask) if backed else _to_gpu_csr(X)
         if not backed and X_gpu is adata.X:
-            # normalisation below rewrites X_gpu.data in place
-            # (the is check narrows X_gpu to the adata.X union type)
             X_gpu = X_gpu.copy()  # type: ignore[union-attr]
 
         if feature_weights is not None:
@@ -578,16 +510,13 @@ def spectral(
 
     logger.info("Eigen-decomposition done.")
 
-    # eigsh leaves each eigenvector's sign arbitrary; pin it to the data
     evecs = evecs * _pinned_signs(evecs)
 
-    # ---- SD weighting ----
     if weighted_by_sd:
         pos_mask = evals > 0
         evals = evals[pos_mask]
         evecs = evecs[:, pos_mask] * cp.sqrt(evals)
 
-    # ---- Transfer back to CPU ----
     evals_np = cp.asnumpy(evals)
     evecs_np = cp.asnumpy(evecs)
     cp.get_default_memory_pool().free_all_blocks()

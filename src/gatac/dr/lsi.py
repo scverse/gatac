@@ -70,7 +70,6 @@ __all__ = [
     "iterative_lsi",
 ]
 
-#: ArchR's ``LSIMethod`` string aliases.
 _METHOD_ALIASES = {
     "tf-logidf": 1,
     "log(tf-idf)": 2,
@@ -78,21 +77,6 @@ _METHOD_ALIASES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# TF-IDF kernel — one warp per cell
-# ---------------------------------------------------------------------------
-#
-# A warp per row rather than a thread per row: within-row reads are then
-# coalesced and the per-cell depth reduction is a __shfl_down_sync tree.
-# Measured 1 ms vs 9 ms for the thread-per-row shape on a 20 M-nonzero matrix.
-#
-# ``idf`` arrives pre-transformed — log(1 + n/df) for methods 1 and 3, bare
-# n/df for method 2 — so the log over the feature axis is paid n_features
-# times instead of nnz times.
-#
-# ``inv_depth`` is supplied by the caller, never derived here, because
-# projection must use the *new* cells' depth while taking the IDF from
-# training.
 _tfidf_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
@@ -112,9 +96,9 @@ _tfidf_kernel = cp.RawKernel(
             float tf = x * inv;
             float w  = idf[indices[j]];
             float v;
-            if      (method == 1) v = tf * w;                        // tf-logidf
-            else if (method == 2) v = log1pf(tf * w * scale_to);     // log(tf-idf)
-            else                  v = log1pf(tf) * w;               // logtf-logidf
+            if      (method == 1) v = tf * w;
+            else if (method == 2) v = log1pf(tf * w * scale_to);
+            else                  v = log1pf(tf) * w;
             data[j] = v;
         }
     }
@@ -130,27 +114,8 @@ def _launch_warp_per_row(kernel, n_rows: int, *args) -> None:
     kernel((grid,), (block,), args)
 
 
-# ---------------------------------------------------------------------------
-# Deterministic sparse matrix-vector product
-# ---------------------------------------------------------------------------
-#
-# cuSPARSE's SpMV is not run-to-run deterministic. Measured on the 27 M-nonzero
-# TF-IDF matrix of the 4,437-cell PBMC fixture, eight repeats of ``X @ v`` with
-# a byte-identical input vector gave eight different results (max |d| 2.9e-3 on
-# values of order 1e3); the same held for ``Xᵀ @ v`` and for the SpMM path with
-# a single column. That — not the eigensolver's random start — is where LSI's
-# irreproducibility comes from: seeding the start vector only halved the
-# run-to-run spread of the embedding (max |Δu| 1.7e-5 → 6.6e-6), because every
-# Lanczos step re-randomises the low bits again. Every dense primitive the
-# solver otherwise uses (gemv, gemm, nrm2, dot, eigh) *was* bitwise
-# reproducible over 5 repeats of the same test.
-#
-# One warp per row with a strided partial sum and a fixed ``__shfl_down_sync``
-# reduction tree fixes the summation order, so the result is bitwise
-# reproducible. Accumulating in double costs nothing on a memory-bound kernel
-# and buys accuracy rather than spending it: against ArchR's float64 irlba on
-# the 643-cell G0 fixture, LSIMethod 2 held its 1.8e-7 worst-case relative
-# singular-value error, where a float32 accumulator drifted to 1.5e-6.
+# QUIRK(cuSPARSE / CuPy): csr_matrix @ v and SpMM are nondeterministic run-to-run (measured max |d| 2.9e-3
+# on 27M-nnz PBMC), so use a fixed-order warp-per-row double-accumulating reduction for bitwise reproducibility.
 _csr_spmv_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
@@ -192,10 +157,6 @@ def _spmv(A: cusp.csr_matrix, x: cp.ndarray, out: cp.ndarray) -> cp.ndarray:
     return out
 
 
-# The dense-right-hand-side counterpart. One warp per row still, but eight
-# accumulators deep so a k=30 product reads each row four times rather than
-# thirty; that is what keeps it competitive with cuSPARSE's SpMM while summing
-# in a fixed order.
 _CSR_SPMM_TILE = 8
 _csr_spmm_kernel = cp.RawKernel(
     r"""
@@ -277,7 +238,6 @@ def _gram_operator(
         raise TypeError(f"the deterministic solver needs a float32 matrix, got {X.dtype}.")
     XT = X.T.tocsr()
     m, n = X.shape
-    # m <= n: y = X (Xᵀ v), an (m, m) operator; otherwise y = Xᵀ (X v).
     first, second = (XT, X) if m <= n else (X, XT)
     p = min(m, n)
     tmp = cp.empty(first.shape[0], dtype=cp.float32)
@@ -315,11 +275,6 @@ def _cupy_seed(seed: int):
         cp.random.set_random_state(prev)
 
 
-# ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class LSIModel:
     """
@@ -331,28 +286,32 @@ class LSIModel:
     contradict the settings beside it.
     """
 
-    embedding: np.ndarray  #: (n_cells, n_comps) V @ diag(d)
-    singular_values: np.ndarray  #: (n_comps,)
-    feature_loadings: np.ndarray  #: (n_kept, n_comps) — retained features, `idx` order
-    idx: np.ndarray  #: retained feature indices, into the fitted feature set
-    row_sums: np.ndarray  #: training per-feature sums over `idx` (ArchR rowSm)
-    n_train: int  #: training cell count (ArchR nCol)
+    embedding: np.ndarray
+    """(n_cells, n_comps) V @ diag(d)."""
+    singular_values: np.ndarray
+    """(n_comps,)."""
+    feature_loadings: np.ndarray
+    """(n_kept, n_comps) — retained features, `idx` order."""
+    idx: np.ndarray
+    """Retained feature indices, into the fitted feature set."""
+    row_sums: np.ndarray
+    """Training per-feature sums over `idx` (ArchR rowSm)."""
+    n_train: int
+    """Training cell count (ArchR nCol)."""
     method: int
     scale_to: float
     binarize: bool
-    scale_by_sv: bool = True  #: embedding is U·S (True) or U (False)
-    deterministic: bool = True  #: whether the *reproducible* solver ran
+    scale_by_sv: bool = True
+    """Embedding is U·S (True) or U (False)."""
+    deterministic: bool = True
+    """Whether the *reproducible* solver ran."""
     random_state: int = 0
-    depth_cor: np.ndarray | None = None  #: ``|r|`` with log10 depth, per component
+    depth_cor: np.ndarray | None = None
+    """``|r|`` with log10 depth, per component."""
     dims_dropped: np.ndarray = field(default_factory=lambda: np.array([], dtype=int))
     n_held_out: int = 0
     n_zero_depth_projected: int = 0
     n_empty_cells: int = 0
-
-
-# ---------------------------------------------------------------------------
-# Pieces
-# ---------------------------------------------------------------------------
 
 
 def _resolve_method(method: int | str) -> int:
@@ -386,8 +345,6 @@ def _feature_sums(X: cusp.csr_matrix, binarize: bool) -> cp.ndarray:
     """Per-feature sums over the rows of *X*, honouring *binarize* (ArchR ``rowSm``)."""
     n_features = X.shape[1]
     if binarize:
-        # In a valid CSR each (row, col) pair appears once, so a bincount over
-        # the column indices is the document frequency — no binary copy needed.
         return bincount(X.indices, minlength=n_features).astype(cp.float32)
     return cp.asarray(X.sum(axis=0), dtype=cp.float32).ravel()
 
@@ -456,7 +413,7 @@ def tfidf_gpu(
 
     if inv_depth is None:
         depth = _cell_depth(X, binarize)
-        # ArchR: colSm[colSm == 0] <- 1, so an empty row stays all-zero
+        # QUIRK(ArchR): colSm[colSm == 0] <- 1 so an empty row stays all-zero.
         depth = cp.where(depth == 0, cp.float32(1.0), depth)
         inv_depth = (cp.float32(1.0) / depth).astype(cp.float32)
     else:
@@ -579,8 +536,6 @@ def _svd_deterministic(
     )
     del gram
 
-    # Below svds' own rank cutoff the singular value is reported as zero and
-    # the vector replaced by an arbitrary orthonormal one; mirror that.
     w = cp.maximum(w, 0)
     cutoff = 1e3 * float(np.finfo(np.float32).eps) * float(w.max())
     above = w > cutoff
@@ -589,9 +544,9 @@ def _svd_deterministic(
     s[:n_large] = cp.sqrt(w[above])
     x = cp.ascontiguousarray(x[:, above])
 
-    if m <= n:  # gram was X Xᵀ, so x holds the left vectors
+    if m <= n:
         u, v = x, _spmm(XT, x) / s[:n_large]
-    else:  # gram was Xᵀ X, so x holds the right ones
+    else:
         v, u = x, _spmm(X, x) / s[:n_large]
     del XT
     u = _augment_orthonormal(u, n_comps - n_large, rng)
@@ -662,9 +617,6 @@ def _svd(
 
     order = cp.argsort(s)[::-1]
     u, s, vt = u[:, order], s[order], vt[order]
-    # svds leaves each component's sign arbitrary and does not reproduce it
-    # across runs; pin it so the embedding is a deterministic function of the
-    # data (see _flip_signs).
     u, vt = _flip_signs(u, vt)
     return u, s, vt
 
@@ -720,7 +672,8 @@ def scale_dims(embedding: np.ndarray, scale_max: float | None = None) -> np.ndar
         The scaled embedding, float32.
     """
     e = np.asarray(embedding, dtype=np.float64)
-    sd = e.std(axis=1, ddof=1, keepdims=True)  # matrixStats::rowSds
+    # QUIRK(ArchR / R): ddof=1 matches matrixStats::rowSds.
+    sd = e.std(axis=1, ddof=1, keepdims=True)
     sd = np.where(sd == 0, 1.0, sd)
     z = (e - e.mean(axis=1, keepdims=True)) / sd
     if scale_max is not None:
@@ -756,7 +709,6 @@ def drop_depth_correlated(
     e_sd = e.std(axis=0)
 
     if d_sd == 0:
-        # constant depth — correlation is undefined, nothing to drop
         r = np.zeros(e.shape[1])
     else:
         dz = (d - d.mean()) / d_sd
@@ -767,11 +719,6 @@ def drop_depth_correlated(
 
     keep = np.ones(e.shape[1], dtype=bool) if cutoff is None else (r <= cutoff)
     return keep, r
-
-
-# ---------------------------------------------------------------------------
-# Fit / project
-# ---------------------------------------------------------------------------
 
 
 def compute_lsi(
@@ -863,7 +810,6 @@ def compute_lsi(
     method = _resolve_method(method)
     n_cells, n_features = X.shape
 
-    # ---- depth, honouring binarize ---------------------------------------
     X_gpu_full = _to_gpu_csr(X) if chunk_size is None else None
     if X_gpu_full is not None:
         depth_all = _cell_depth(X_gpu_full, binarize)
@@ -874,7 +820,6 @@ def compute_lsi(
         )
     depth_np = cp.asnumpy(depth_all)
 
-    # ---- cell bookkeeping -------------------------------------------------
     empty = depth_np == 0
     n_empty = int(empty.sum())
     if n_empty and not allow_empty_cells:
@@ -897,8 +842,6 @@ def compute_lsi(
         lo, hi = np.quantile(depth_np[~empty], sorted(outlier_quantiles))
         held = ((depth_np <= lo) | (depth_np >= hi)) & ~empty
         if held.all() or (int((~empty).sum()) - int(held.sum())) < n_comps + 1:
-            # Near-constant depth makes lo == hi, so the condition catches
-            # every cell. Fitting nothing is worse than fitting everything.
             logger.warning(
                 "Depth-outlier hold-out would leave "
                 f"{n_cells - int(held.sum())} training cell(s) for "
@@ -912,13 +855,11 @@ def compute_lsi(
     if n_held_out:
         logger.info(f"Holding out {n_held_out} depth-outlier cell(s); fitting on {n_train}.")
 
-    # ---- training submatrix ----------------------------------------------
     if X_gpu_full is not None:
         X_train = X_gpu_full if n_held_out == 0 else X_gpu_full[cp.asarray(train_mask)]
     else:
         X_train = X.tocsr() if n_held_out == 0 else X.tocsr()[train_mask]
 
-    # ---- retained features (ArchR: rowSm > 0 on training cells) ----------
     if X_gpu_full is not None:
         row_sums_all = _feature_sums(X_train, binarize)
         keep_feat = row_sums_all > 0
@@ -943,7 +884,6 @@ def compute_lsi(
             f"{min(n_train, n_kept)} (n_train={n_train}, kept={n_kept})."
         )
 
-    # ---- TF-IDF + SVD -----------------------------------------------------
     idf = _idf_from_row_sums(row_sums, n_train, method)
 
     if X_gpu_full is not None:
@@ -962,7 +902,6 @@ def compute_lsi(
         u, s, vt = _svd(X_fit, n_comps, tol=tol, ncv=ncv, random_state=random_state, deterministic=deterministic)
         del X_fit
     else:
-        # X_gpu_full is None only for a streamed run
         assert chunk_size is not None
         Xf = X_train[:, idx].tocsr() if n_kept < n_features else X_train.tocsr()
         Xf = _tfidf_host_chunked(
@@ -982,7 +921,7 @@ def compute_lsi(
     cp.get_default_memory_pool().free_all_blocks()
 
     emb_train = (u * s) if scale_by_sv else u
-    loadings = cp.asnumpy(vt.T)  # (n_kept, n_comps)
+    loadings = cp.asnumpy(vt.T)
     s_np = cp.asnumpy(s)
 
     model = LSIModel(
@@ -1005,7 +944,6 @@ def compute_lsi(
     del u, s, vt, emb_train
     cp.get_default_memory_pool().free_all_blocks()
 
-    # ---- reinsert held-out cells by projection ---------------------------
     if n_held_out:
         X_out = X_gpu_full[cp.asarray(~train_mask)] if X_gpu_full is not None else X.tocsr()[~train_mask]
         proj, n_zero = _project(model, X_out, already_subset=False)
@@ -1016,7 +954,6 @@ def compute_lsi(
     del X_gpu_full
     cp.get_default_memory_pool().free_all_blocks()
 
-    # ---- depth-correlation filter ----------------------------------------
     if depth is None:
         logger.warning(
             "No `depth` supplied for the depth-correlation filter; falling "
@@ -1027,10 +964,8 @@ def compute_lsi(
     else:
         depth_for_cor = np.asarray(depth)
 
-    # ArchR filters on the *scaled* dims (.LSICluster and getReducedDims both
-    # z-score per cell first), and because that scaling is per row rather than
-    # per column it changes the correlations — on a real tile matrix it was the
-    # difference between dropping component 1 and keeping it.
+    # QUIRK(ArchR): filter depth correlation on row-scaled dims (.LSICluster / getReducedDims),
+    # which changes per-component correlations vs unscaled embeddings.
     keep, r = drop_depth_correlated(scale_dims(model.embedding), depth_for_cor, cutoff=depth_cor_cutoff)
     model.depth_cor = r
     model.dims_dropped = np.where(~keep)[0]
@@ -1042,8 +977,6 @@ def compute_lsi(
         )
         model.embedding = model.embedding[:, keep]
 
-    # A flat trailing spectrum means the surplus components are not supported
-    # by the data — and they are what makes the solver slow.
     if len(s_np) > 5:
         tail = s_np[-5:]
         if float(tail[0] / tail[-1]) < 1.02:
@@ -1079,11 +1012,8 @@ def _tfidf_host_chunked(
         d_indices = cp.asarray(X.indices[d0:d1].astype(np.int32))
         d_indptr = cp.asarray((X.indptr[start : end + 1] - d0).astype(np.int32))
 
-        # Reuse _cell_depth on a device view of the chunk rather than summing
-        # rows host-side: np.add.reduceat returns the element itself, not 0,
-        # when two consecutive offsets are equal, so it silently mis-sums an
-        # empty row. compute_lsi excludes empty rows before reaching here, but
-        # this helper should not depend on that.
+        # QUIRK(numpy.add.reduceat): equal adjacent offsets return the element instead of 0,
+        # silently mis-summing empty rows; reuse _cell_depth on device instead.
         chunk_view = cusp.csr_matrix((d_data, d_indices, d_indptr), shape=(n_rows, X.shape[1]))
         depth = _cell_depth(chunk_view, binarize)
         inv_depth = (cp.float32(1.0) / cp.maximum(depth, 1.0)).astype(cp.float32)
@@ -1111,17 +1041,14 @@ def _project(model: LSIModel, X_new, already_subset: bool = False) -> tuple[np.n
     """Core of :func:`project_lsi`; returns ``(embedding, n_zero_depth)``."""
     Xg = _to_gpu_csr(X_new)
 
-    # 1. subset to the retained features
     if not already_subset and Xg.shape[1] != len(model.idx):
         Xg = _to_gpu_csr(Xg[:, cp.asarray(model.idx)])
     Xg = Xg.copy()
 
-    # 2/3. the fitted binarize setting, then depth recomputed on THESE cells
     depth = _cell_depth(Xg, model.binarize)
     n_zero = int(cp.sum(depth == 0))
     inv_depth = (cp.float32(1.0) / cp.where(depth == 0, cp.float32(1.0), depth)).astype(cp.float32)
 
-    # 4/5. TF from the new cells' depth, IDF from the training row sums
     idf = _idf_from_row_sums(cp.asarray(model.row_sums), model.n_train, model.method)
     tfidf_gpu(
         Xg,
@@ -1132,16 +1059,11 @@ def _project(model: LSIModel, X_new, already_subset: bool = False) -> tuple[np.n
         inv_depth=inv_depth,
     )
 
-    # Deterministic on purpose: this is the step that places the held-out
-    # depth-outlier cells back into the embedding, so cuSPARSE's
-    # nondeterministic SpMM here would make the *output* of an otherwise
-    # bitwise-reproducible fit differ run to run — measured at 1e-4 absolute on
-    # the 179 held-out cells of the PBMC fixture, with the 4,258 fitted cells
-    # already identical.
+    # QUIRK(cuSPARSE): use deterministic _spmm for held-out projection so outputs stay bitwise reproducible
+    # (cuSPARSE SpMM drifted 1e-4 on the 179 held-out PBMC cells).
     loadings = cp.asarray(model.feature_loadings, dtype=cp.float32)
     emb = _spmm(Xg, loadings) if Xg.dtype == cp.float32 else Xg.dot(loadings)
     if not model.scale_by_sv:
-        # X @ loadings is U·S; an unscaled model embeds the fitted cells as U
         s = cp.asarray(model.singular_values, dtype=cp.float32)
         emb = emb / cp.where(s == 0, cp.float32(1.0), s)
     out = cp.asnumpy(emb).astype(np.float32)
@@ -1192,19 +1114,6 @@ def project_lsi(model: LSIModel, X_new) -> np.ndarray:
     return emb
 
 
-# ---------------------------------------------------------------------------
-# Iterative-LSI feature selection (ArchR addIterativeLSI / .identifyVarFeatures)
-# ---------------------------------------------------------------------------
-#
-# Per-cluster pseudo-bulk accumulation with one warp per cell and an atomicAdd
-# per nonzero. This avoids both temporaries the naive form needs: the
-# nnz-sized row-id array a searchsorted approach builds, and the
-# n_clusters x n_features int64 bincount.
-#
-# float32 accumulation is exact here: the values added are small integers
-# (1 when binarizing, otherwise raw counts), and integers below 2^24 are
-# represented exactly. The normalisation and variance that follow run in
-# float64, so a near-tie in the variance ranking is not decided by float32.
 _cluster_sums_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
@@ -1309,7 +1218,7 @@ def initial_features(
     n_nonzero = int((acc > 0).sum())
     rm_top = int(np.floor((1.0 - filter_quantile) * total_features))
 
-    # R's order() is stable, so ties keep ascending index order
+    # QUIRK(R / ArchR): stable sort matches R's order() tie-breaking.
     order = np.argsort(-acc, kind="stable")
     if n_nonzero > 2.25 * n_features:
         top = order[rm_top : rm_top + n_features]
@@ -1448,10 +1357,8 @@ def cluster_var_features(
             _accumulate(_to_gpu_csr(Xh[start:end]), codes_gpu[start:end])
             cp.get_default_memory_pool().free_all_blocks()
 
-    # float64 from here: a near-tie in the variance ranking should not be
-    # decided by float32 rounding, and the group matrix is only k x n_pool.
     g = group.astype(cp.float64)
-    group = None  # free it; _accumulate is done
+    group = None
     totals = g.sum(axis=1, keepdims=True)
     totals = cp.where(totals == 0, cp.float64(1.0), totals)
     g = cp.log2(g / totals * cp.float64(scale_to) + cp.float64(1.0))
@@ -1462,11 +1369,6 @@ def cluster_var_features(
     n_sel = min(n_features, n_pool)
     idx = np.argsort(-var, kind="stable")[:n_sel]
     return np.sort(idx), var
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 
 def _resolve_features(adata, features) -> np.ndarray | None:
@@ -1833,7 +1735,6 @@ def model_from_adata(adata, uns_key: str = "lsi") -> LSIModel:
         scale_to=float(stored["scale_to"]),
         binarize=bool(stored["binarize"]),
         scale_by_sv=bool(stored.get("scale_by_sv", True)),
-        # absent in models written before the reproducible solver existed
         deterministic=bool(stored.get("deterministic", False)),
         random_state=int(stored["random_state"]),
     )
@@ -1968,7 +1869,7 @@ def iterative_lsi(
     >>> adata.obsm["X_iterative_lsi"].shape
     (n_cells, 30)
     """
-    from ._clustering import snn_cluster  # local: keeps cuGraph off import gatac
+    from ._clustering import snn_cluster
 
     method_id = _resolve_method(method)
     if iterations < 1:
@@ -1978,10 +1879,6 @@ def iterative_lsi(
     n_cells, n_vars = X.shape
     depth = _resolve_depth(adata, depth_key)
 
-    # Every keyword `snn_cluster` takes, so that `cluster_params` can reach
-    # all of them: `quantize` and `max_resolution_retries` were previously
-    # unreachable from here, which made them impossible to ablate through the
-    # public API even though both change the partition.
     params: dict[str, Any] = {
         "k": 20,
         "resolution": 2.0,
@@ -2000,10 +1897,6 @@ def iterative_lsi(
             raise ValueError(f"Unknown cluster_params: {sorted(unknown)}. Known keys: {sorted(params)}.")
         params.update(cluster_params)
 
-    # Upload once and slice on the device. scipy's fancy column indexing on a
-    # 65 M-nonzero CSR measured 0.45-0.50 s per call against 0.03 s for the
-    # same slice in cupyx, and this loop takes three of them. Skipped when
-    # streaming, since the point of chunk_size is that the matrix does not fit.
     X_dev = None
     if chunk_size is None and sp.issparse(X):
         X_dev = _to_gpu_csr(X)
@@ -2011,14 +1904,11 @@ def iterative_lsi(
     def _select(cols):
         """Columns *cols* of the input matrix, sliced wherever it lives."""
         if len(cols) == n_vars:
-            # The pool can cover every feature, in which case scipy still
-            # builds a full copy for nothing.
             return X_dev if X_dev is not None else X
         if X_dev is not None:
             return X_dev[:, cp.asarray(cols)]
         return X[:, cols]
 
-    # ---- accessibility, computed once over every feature ------------------
     acc = feature_accessibility(X_dev if X_dev is not None else X, binarize=binarize)
     features = initial_features(
         acc,
@@ -2049,9 +1939,8 @@ def iterative_lsi(
             binarize=binarize,
             outlier_quantiles=outlier_quantiles,
             depth=depth,
-            depth_cor_cutoff=None,  # filtered per round below, and at the end
-            allow_empty_cells=True,  # the algorithm picks the features, so
-            # emptiness is not the user's to fix
+            depth_cor_cutoff=None,
+            allow_empty_cells=True,
             scale_by_sv=True,
             tol=tol,
             ncv=ncv,
@@ -2062,7 +1951,6 @@ def iterative_lsi(
         if it == iterations:
             break
 
-        # ---- ArchR .LSICluster: scale, drop depth-correlated, cluster -----
         z = scale_dims(model.embedding)
         depth_for_cor = (
             depth if depth is not None else cp.asnumpy(_cell_depth(_to_gpu_csr(_select(features)), binarize))
@@ -2084,8 +1972,7 @@ def iterative_lsi(
         cluster_labels[it] = labels
         logger.info(f"  round {it}: {len(np.unique(labels))} cluster(s) on {keep.sum()} dim(s)")
 
-        # ArchR: `if (nClust == 1) return(prevFeatures)` — a single cluster
-        # carries no between-cluster variance, so the feature set is kept.
+        # QUIRK(ArchR): keep previous features when clustering produces a single cluster (nClust == 1).
         if len(np.unique(labels)) < 2:
             logger.warning(
                 f"  round {it}: clustering returned a single cluster; keeping "
@@ -2093,7 +1980,6 @@ def iterative_lsi(
             )
             continue
 
-        # ---- variable features over the accessibility pool ----------------
         if X_pool is None:
             X_pool = _select(pool)
         sel_in_pool, _var = cluster_var_features(
@@ -2108,12 +1994,10 @@ def iterative_lsi(
 
     del X_pool
     cp.get_default_memory_pool().free_all_blocks()
-    # iterations >= 1, so the loop fits at least once
     assert model is not None
 
-    # ---- final depth-correlation filter, on the scaled embedding ----------
     depth_final = depth if depth is not None else cp.asnumpy(_cell_depth(_to_gpu_csr(_select(features)), binarize))
-    X_dev = None  # free the device copy; _select is done
+    X_dev = None
     keep, r = drop_depth_correlated(scale_dims(model.embedding), depth_final, cutoff=depth_cor_cutoff)
     embedding = model.embedding[:, keep]
     dims_dropped = np.where(~keep)[0]

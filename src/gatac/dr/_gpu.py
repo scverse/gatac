@@ -38,10 +38,6 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# CUDA kernels – avoid materialising O(nnz) index arrays
-# ---------------------------------------------------------------------------
-
 _scale_rows_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
@@ -78,11 +74,6 @@ _row_norms_sq_kernel = cp.RawKernel(
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
 def _launch_1d(kernel, n: int, *args):
     """Launch a 1-D grid CUDA kernel with *n* threads."""
     block = 256
@@ -102,25 +93,16 @@ def _to_gpu_csr(X) -> cusp.csr_matrix:
     if isinstance(X, cusp.csr_matrix):
         if X.dtype == cp.float32:
             return X
-        # Convert only the data array; share indices/indptr
         return cusp.csr_matrix((X.data.astype(cp.float32), X.indices, X.indptr), shape=X.shape)
     if isinstance(X, cusp.spmatrix):
         return _to_gpu_csr(X.tocsr())
     if sp.issparse(X):
-        # scipy-stubs narrow issparse to SparseABC, which declares no methods
         X_csr = X.tocsr()  # type: ignore[attr-defined]
         if X_csr.dtype == np.float32:
             return cusp.csr_matrix(X_csr)
-        # Build a scipy CSR with float32 data sharing index arrays — avoids a
-        # full-matrix float conversion on the CPU before the GPU upload.
         data_f32 = X_csr.data.astype(np.float32)
         return cusp.csr_matrix(sp.csr_matrix((data_f32, X_csr.indices, X_csr.indptr), shape=X_csr.shape))
     raise TypeError(f"Unsupported matrix type: {type(X)}")
-
-
-# ---------------------------------------------------------------------------
-# Page-locked row chunks
-# ---------------------------------------------------------------------------
 
 
 class _PinnedChunk:
@@ -141,7 +123,6 @@ class _PinnedChunk:
 
     __slots__ = ("data", "indices", "indptr", "shape", "row_start", "row_end", "_pins")
 
-    # Set through setattr in __init__
     data: np.ndarray
     indices: np.ndarray
     indptr: np.ndarray
@@ -157,8 +138,6 @@ class _PinnedChunk:
             ("indices", csr.indices.astype(np.int32, copy=False)),
             ("indptr", csr.indptr.astype(np.int32, copy=False)),
         ):
-            # PinnedMemory → cudaMallocHost (no pool cap).
-            # PinnedMemoryPointer exposes the buffer protocol for np.frombuffer.
             mem = cp.cuda.PinnedMemory(src.nbytes, 0)
             ptr = cp.cuda.PinnedMemoryPointer(mem, 0)
             arr = np.frombuffer(ptr, dtype=src.dtype).reshape(src.shape)
@@ -220,8 +199,6 @@ class ChunkedMatrix:
         logger.info(f"ChunkedMatrix: {n_rows:,} rows in {len(self.chunks)} pinned chunks of <= {chunk_size:,}")
         self._stream = cp.cuda.Stream(non_blocking=True)
 
-    # -- internals ---------------------------------------------------------
-
     def _upload(self, pc: _PinnedChunk) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
         """Start the copy of *pc* on the side stream; arrays are valid once it is synchronised."""
         with self._stream:
@@ -240,17 +217,13 @@ class ChunkedMatrix:
                 nxt_ev = cp.cuda.Event()
                 nxt_ev.record(self._stream)
 
+            # QUIRK(CuPy >= 14.2): csr_matrix() reads indptr on the default stream without waiting for self._stream.
             cur_ev.synchronize()
-            # Build the matrix only once its copies are done: CuPy >= 14.2 reads
-            # indptr in the constructor, on the default stream, which does not
-            # wait for self._stream
             yield pc, cusp.csr_matrix(cur_gpu, shape=pc.shape)
-            cur_gpu = None  # free the chunk before the next one's copy lands
+            cur_gpu = None
 
             if nxt_gpu is not None:
                 cur_gpu, cur_ev = nxt_gpu, nxt_ev
-
-    # -- products ----------------------------------------------------------
 
     def matvec(self, v: cp.ndarray) -> cp.ndarray:
         """``X @ v``, preserving the input's dimensionality."""
@@ -269,8 +242,6 @@ class ChunkedMatrix:
         for pc, gpu in self._stream_chunks():
             w += gpu.T.dot(v[pc.row_start : pc.row_end])
         return w.reshape(-1, 1) if len(shp) == 2 else w
-
-    # -- operators ---------------------------------------------------------
 
     def as_operator(self) -> cusla.LinearOperator:
         """
