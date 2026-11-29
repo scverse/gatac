@@ -50,22 +50,17 @@ logger = logging.getLogger(__name__)
 _INT32_MAX = 2147483647
 
 
-# =============================================================================
-# Gene-model evaluation
-# =============================================================================
 def _eval_gene_model(model: str | Callable, x: cp.ndarray) -> cp.ndarray:
     """Evaluate the ArchR ``geneModel`` on a CuPy array of signed distances.
 
     ``model`` is either a callable ``f(x) -> weight`` or an R/Python-style
     expression string in ``x`` (e.g. ``"exp(-abs(x)/5000) + exp(-1)"``).
-    Only a small whitelist of math functions is exposed to ``eval``.
+    Expression strings are evaluated with ``eval`` (leaving Python builtins
+    intact for CuPy kernel JIT) and must come from a trusted caller, as in ArchR.
     """
     if callable(model):
         return cp.asarray(model(x), dtype=cp.float64)
-    # Mirrors ArchR's eval(parse(text = geneModel)); exposes the math names the
-    # model can use. Builtins are left intact because cupy's first-time kernel
-    # JIT needs __import__ available. The model string is trusted (a parameter),
-    # exactly as in ArchR.
+    # QUIRK(CuPy JIT): keep builtins in eval env because first-time kernel JIT requires __import__.
     env = {
         "x": x,
         "exp": cp.exp,
@@ -80,9 +75,6 @@ def _eval_gene_model(model: str | Callable, x: cp.ndarray) -> cp.ndarray:
     return cp.asarray(eval(model, env), dtype=cp.float64)
 
 
-# =============================================================================
-# Gene annotation -> regulatory regions
-# =============================================================================
 def load_gene_score_annotation(
     gene_anno: str | Path,
     gene_upstream: int = 5000,
@@ -118,7 +110,6 @@ def load_gene_score_annotation(
             }
         )
         df["chrom"] = df["chrom"].astype(str)
-        # genomic start < end; normalise strand to +/-
         g_start = df["start"].astype(np.int64).to_numpy()
         g_end = df["end"].astype(np.int64).to_numpy()
         lo = np.minimum(g_start, g_end)
@@ -138,20 +129,18 @@ def load_gene_score_annotation(
     plus = strand == "+"
 
     if use_tss:
-        # Gene model anchored on the 1bp TSS, then extended.
         tss = np.where(plus, lo, hi)
         gene_start = tss
         gene_end = tss
-        # extend the 1bp TSS
         ext_start = np.where(plus, tss - gene_upstream, tss - gene_downstream)
         ext_end = np.where(plus, tss + gene_downstream, tss + gene_upstream)
     else:
-        gene_start = np.where(plus, lo, hi)  # TSS (strand 5')
-        gene_end = np.where(plus, hi, lo)  # TES (strand 3')
+        gene_start = np.where(plus, lo, hi)
+        gene_end = np.where(plus, hi, lo)
         ext_start = np.where(plus, lo - gene_upstream, lo - gene_downstream)
         ext_end = np.where(plus, hi + gene_downstream, hi + gene_upstream)
 
-    # ArchR clamps nothing here (seqlengths removed); negative starts handled later.
+    # QUIRK(ArchR): negative starts are left unclamped here and handled downstream.
     width = (ext_end - ext_start + 1).astype(np.float64)
     m = 1.0 / width
     if use_tss:
@@ -185,12 +174,9 @@ def _load_gtf_genes(gtf_path, gene_name_key, gene_id_key) -> pd.DataFrame:
     return df[["chrom", "start", "end", "strand", "name"]].reset_index(drop=True)
 
 
-# =============================================================================
-# Per-chromosome gene-boundary extended search window
-# =============================================================================
 def _compute_search_window(
-    ext_start: cp.ndarray,  # genomic left of extended gene body, sorted asc
-    ext_end: cp.ndarray,  # genomic right of extended gene body
+    ext_start: cp.ndarray,
+    ext_end: cp.ndarray,
     strand_is_plus: cp.ndarray,
     extend_up: tuple[int, int],
     extend_down: tuple[int, int],
@@ -217,15 +203,11 @@ def _compute_search_window(
         e = cp.minimum(e, _INT32_MAX)
         return s, e
 
-    # "reverse" = genomic-left extension, "forward" = genomic-right extension.
-    # For + strand, left side is upstream; for - strand, left side is downstream.
     p_reverse = cp.where(strand_is_plus, up_max, dn_max)
     p_reverse_min = cp.where(strand_is_plus, up_min, dn_min)
     p_forward = cp.where(strand_is_plus, dn_max, up_max)
     p_forward_min = cp.where(strand_is_plus, dn_min, up_min)
 
-    # Left bound: don't cross previous gene's right edge (+ tile), and keep at
-    # least the minimum extension.
     left_neighbor = cp.empty(n, dtype=cp.int64)
     left_neighbor[0] = 1
     left_neighbor[1:] = pmax_gene[:-1] + tile_size
@@ -233,7 +215,6 @@ def _compute_search_window(
     s = cp.minimum(pmin_gene - p_reverse_min, s)
     s = cp.maximum(s, 1)
 
-    # Right bound: don't cross next gene's left edge (- tile), keep min extension.
     right_neighbor = cp.empty(n, dtype=cp.int64)
     right_neighbor[:-1] = pmin_gene[1:] - tile_size
     right_neighbor[-1] = pmax_gene[-1] + p_forward[-1]
@@ -244,9 +225,6 @@ def _compute_search_window(
     return s, e
 
 
-# =============================================================================
-# Core: gene score matrix on GPU
-# =============================================================================
 def create_gene_score_matrix_gpu(
     fragments_df: cudf.DataFrame,
     gene_regions: pd.DataFrame,
@@ -271,14 +249,12 @@ def create_gene_score_matrix_gpu(
 
     gene_regions = gene_regions[~gene_regions["chrom"].isin(list(exclude_chroms))]
     gene_regions = gene_regions.reset_index(drop=True)
-    # Global, stable gene ordering (genome-wide). Feature index = this order.
     gene_regions = gene_regions.sort_values(["chrom", "ext_start", "name"]).reset_index(drop=True)
     gene_regions["gene_idx"] = np.arange(len(gene_regions))
     n_genes = len(gene_regions)
 
     valid_chroms = sorted(set(gene_regions["chrom"]) - set(exclude_chroms))
 
-    # ---- Cell filtering (mirror make_gene_matrix) -----------------------
     frag_chrom_cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
     fetch_chroms = [c for c in valid_chroms if c in frag_chrom_cats]
     frags_counting = fragments_df[fragments_df["chrom"].isin(fetch_chroms)]
@@ -304,7 +280,6 @@ def create_gene_score_matrix_gpu(
     fetch_bc = [b for b in valid_barcodes.astype(str).to_arrow().to_pylist() if b in bc_cats]
     fragments_df = fragments_df[fragments_df["barcode"].isin(fetch_bc) & fragments_df["chrom"].isin(fetch_chroms)]
 
-    # Fixed cell ordering -> cell_idx
     unique_barcodes = fragments_df["barcode"].unique().reset_index(drop=True)
     barcode_list = unique_barcodes.to_arrow().to_pylist()
     n_cells = len(barcode_list)
@@ -320,10 +295,9 @@ def create_gene_score_matrix_gpu(
 
     logger.debug(f"Gene score: {n_cells} cells x {n_genes} genes over {len(valid_chroms)} chroms")
 
-    # ---- Per-chromosome compute ----------------------------------------
-    gene_blocks: list[sp.csr_matrix] = []  # each (n_genes_chr x n_cells)
-    block_gene_idx: list[np.ndarray] = []  # global gene idx per block row
-    total_gs = cp.zeros(n_cells, dtype=cp.float64)  # per-cell total score
+    gene_blocks: list[sp.csr_matrix] = []
+    block_gene_idx: list[np.ndarray] = []
+    total_gs = cp.zeros(n_cells, dtype=cp.float64)
 
     for chrom in valid_chroms:
         if chrom not in frag_chrom_cats:
@@ -348,7 +322,7 @@ def create_gene_score_matrix_gpu(
             cell_batch_size,
         )
         if block is not None:
-            assert gidx is not None  # None together with block
+            assert gidx is not None
             gene_blocks.append(block)
             block_gene_idx.append(gidx)
             total_gs += col_sums
@@ -356,19 +330,14 @@ def create_gene_score_matrix_gpu(
         del chrom_frags
         cp.get_default_memory_pool().free_all_blocks()
 
-    # ---- Normalise to scale_to per cell & assemble ----------------------
     total_gs_host = cp.asnumpy(total_gs)
     inv = np.zeros_like(total_gs_host)
     nz = total_gs_host > 0
     inv[nz] = scale_to / total_gs_host[nz]
 
     if gene_blocks:
-        full = sp.vstack(gene_blocks, format="csr")  # rows in block order
+        full = sp.vstack(gene_blocks, format="csr")
         row_to_gene = np.concatenate(block_gene_idx)
-        # Genes on chromosomes absent/empty in the fragment file (or whole
-        # chromosomes with no tile overlap) never produce a block. Pad them as
-        # all-zero rows so the matrix always has exactly n_genes rows and stays
-        # aligned with gene_metadata.
         seen = np.zeros(n_genes, dtype=bool)
         seen[row_to_gene] = True
         if not seen.all():
@@ -378,22 +347,18 @@ def create_gene_score_matrix_gpu(
                 format="csr",
             )
             row_to_gene = np.concatenate([row_to_gene, missing_idx])
-        # column scaling by per-cell factor, then reorder rows to global gene idx
         full = full.tocsc()
-        full = full.multiply(sp.csr_matrix(inv.reshape(1, -1)))  # broadcast over rows
+        full = full.multiply(sp.csr_matrix(inv.reshape(1, -1)))
         full = sp.csr_matrix(full)
         full.data = np.round(full.data, 3)
         full.eliminate_zeros()
-        # reorder rows so row r corresponds to global gene_idx
         order = np.argsort(row_to_gene)
         full = full[order]
     else:
         full = sp.csr_matrix((n_genes, n_cells), dtype=np.float64)
 
-    # genes x cells -> cells x genes
     matrix = full.T.tocsr().astype(np.float32)
 
-    # ---- Metadata -------------------------------------------------------
     cell_metadata = barcode_to_idx.merge(cell_metadata, on="barcode", how="left")
     cell_metadata = cell_metadata.sort_values("cell_idx").reset_index(drop=True)
     if cell_metadata["barcode"].dtype != "object":
@@ -420,7 +385,6 @@ def _gene_score_chrom(
     cell_batch_size,
 ) -> tuple[sp.csr_matrix | None, np.ndarray | None, cp.ndarray]:
     """Compute one chromosome's (genes_chr x cells) score block (unnormalised)."""
-    # --- 1. tile x cell count matrix (both insertion ends, capped) -------
     starts = chrom_frags["start"].astype(cp.int64).values
     ends = chrom_frags["end"].astype(cp.int64).values
     cells = chrom_frags["cell_idx"].astype(cp.int32).values
@@ -430,7 +394,7 @@ def _gene_score_chrom(
     pos = cp.concatenate([left_tiles, right_tiles])
     cell2 = cp.concatenate([cells, cells])
 
-    uniq_tiles = cp.unique(pos)  # sorted occupied tile starts
+    uniq_tiles = cp.unique(pos)
     n_tiles = int(uniq_tiles.shape[0])
     tile_row = cp.searchsorted(uniq_tiles, pos).astype(cp.int32)
 
@@ -443,7 +407,6 @@ def _gene_score_chrom(
     ).tocsr()
     del tdf, agg, pos, cell2, tile_row, left_tiles, right_tiles, starts, ends, cells
 
-    # --- 2. gene windows (sorted by ext_start within chrom) --------------
     genes_chr = genes_chr.sort_values("ext_start").reset_index(drop=True)
     ext_start = cp.asarray(genes_chr["ext_start"].to_numpy(), dtype=cp.int64)
     ext_end = cp.asarray(genes_chr["ext_end"].to_numpy(), dtype=cp.int64)
@@ -463,9 +426,6 @@ def _gene_score_chrom(
         use_gene_boundaries,
     )
 
-    # --- 3. overlap genes <-> tiles via searchsorted ---------------------
-    # tile occupies [t, t+tile_size-1]; overlaps [s,e] iff
-    #   t <= e  AND  t + tile_size - 1 >= s  =>  t in [s-tile_size+1, e]
     lo = cp.searchsorted(uniq_tiles, s - tile_size + 1, side="left")
     hi = cp.searchsorted(uniq_tiles, e, side="right")
     counts = (hi - lo).astype(cp.int64)
@@ -475,23 +435,19 @@ def _gene_score_chrom(
     if total_pairs == 0:
         return None, None, cp.zeros(n_cells, dtype=cp.float64)
 
-    # Expand per-gene tile ranges without cp.repeat (which rejects array repeats):
-    # for each flat position, find its gene via searchsorted on cumulative ends.
-    offsets = cp.cumsum(counts)  # exclusive end per gene
+    # QUIRK(CuPy): cp.repeat rejects array repeats.
+    offsets = cp.cumsum(counts)
     flat = cp.arange(total_pairs)
     gene_rep = cp.searchsorted(offsets, flat, side="right").astype(cp.int64)
     grp_start = (offsets - counts)[gene_rep]
     within = flat - grp_start
     tile_rep = lo[gene_rep] + within
 
-    # --- 4. signed distance + model weight -------------------------------
     t_start = uniq_tiles[tile_rep]
     t_end = t_start + tile_size - 1
-    g_lo = ext_start[gene_rep]  # genomic left of extended gene body
-    g_hi = ext_end[gene_rep]  # genomic right
-    # IRanges distance: gap between [g_lo,g_hi] and [t_start,t_end], 0 if overlap
+    g_lo = ext_start[gene_rep]
+    g_hi = ext_end[gene_rep]
     gap = cp.maximum(cp.maximum(g_lo - t_end - 1, t_start - g_hi - 1), 0)
-    # sign relative to strand-5' (TSS direction); symmetric models ignore it
     sign = cp.sign(t_start - g_tss[gene_rep])
     sign = cp.where(plus[gene_rep], sign, -sign)
     x = (gap * sign).astype(cp.float64)
@@ -505,7 +461,6 @@ def _gene_score_chrom(
     ).tocsr()
     del gene_rep, tile_rep, within, grp_start, x, w, t_start, t_end, g_lo, g_hi, sign
 
-    # --- 5. gene score block = W @ M  (genes_chr x cells) ----------------
     if cell_batch_size and n_cells > cell_batch_size:
         blocks = []
         for c0 in range(0, n_cells, cell_batch_size):
@@ -535,9 +490,6 @@ def _cusparse_to_scipy(mat) -> sp.csr_matrix:
     )
 
 
-# =============================================================================
-# AnnData export + top-level driver
-# =============================================================================
 def gene_score_to_anndata(matrix, cell_metadata, gene_metadata):
     """Build the cells × genes AnnData of a gene score matrix, indexed by barcode and gene name."""
     import scanpy as sc

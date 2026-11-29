@@ -21,18 +21,13 @@ import os
 from importlib.metadata import EntryPoint, entry_points, version
 from typing import TYPE_CHECKING
 
-# libcudf means to default KvikIO to POSIX reads, but opens the first file
-# before applying that, so each process probes cuFile/GPUDirect Storage once
-# (seconds on nodes without it). Apply libcudf's intended default up front.
+# QUIRK(libcudf / kvikio): libcudf opens the first file before defaulting KvikIO to POSIX,
+# probing cuFile/GPUDirect Storage for seconds on nodes without it; set it up front.
 os.environ.setdefault("KVIKIO_COMPAT_MODE", "ON")
-# KvikIO 26.10 writes files with direct I/O by default, which fails with an
-# illegal memory access on some systems (WSL2); cuDF's to_csv / to_parquet go
-# through it. Writing through the page cache, as before 26.10, works everywhere.
+# QUIRK(kvikio 26.10): direct I/O writes fail with illegal memory access on WSL2
+# (via cuDF to_csv/to_parquet); keep page-cache writes as before 26.10.
 os.environ.setdefault("KVIKIO_AUTO_DIRECT_IO_WRITE", "OFF")
 
-# The submodules are imported on first use (gatac.pp, `from gatac import pp`):
-# `import gatac` is quick, and the CLI parses its arguments and shows --help
-# without RAPIDS. Each checks first that RAPIDS is installed (gatac._rapids).
 _SUBMODULES = ("io", "pp", "dr", "peak", "motif", "tobias", "pl", "gpu")
 
 if TYPE_CHECKING:
@@ -40,19 +35,6 @@ if TYPE_CHECKING:
 
 __version__ = version("gatac")
 __all__ = ["io", "pp", "dr", "peak", "motif", "tobias", "pl", "gpu", "extensions", "set_verbosity"]
-
-
-# ---------------------------------------------------------------------------
-# Extensions
-# ---------------------------------------------------------------------------
-# A package extends GATAC by declaring an entry point in the "gatac.ext"
-# group, e.g. in its pyproject.toml:
-#
-#     [project.entry-points."gatac.ext"]
-#     chromafold = "gatac_chromafold"
-#
-# and ``gatac.chromafold`` then imports gatac_chromafold on first access.
-# Core names always win: an extension cannot replace gatac.io, gatac.pp, ...
 
 
 def extensions() -> dict[str, EntryPoint]:
@@ -81,15 +63,6 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_SUBMODULES) | set(extensions()))
-
-
-# ---------------------------------------------------------------------------
-# Package-level logging
-# ---------------------------------------------------------------------------
-# GATAC's INFO messages are shown by default: on stderr while logging is not
-# configured, and through the application's own handlers once it is (root
-# logger handlers, e.g. logging.basicConfig or pytest's caplog), so they are
-# never printed twice. gatac.set_verbosity("WARNING") silences them.
 
 
 class _DefaultHandler(logging.StreamHandler):

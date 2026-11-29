@@ -53,10 +53,6 @@ def fragment_size_distribution(
     >>> import gatac as ga
     >>> ax = ga.pl.fragment_size_distribution("pbmc.parquet")
     """
-    # Fragments per size, counted on the GPU one batch at a time. Drawing the
-    # sizes that occur, weighted by their counts, gives the same bins as a
-    # histogram of every fragment. 16 row groups per batch keep the GPU
-    # memory near 1 GB on any library.
     n_per_size = cp.zeros(max_size, dtype=cp.int64)
     for batch in FragmentFile(parquet_path).iter_batches(["start", "end"], row_groups_per_batch=16):
         size = batch["end"].values.astype(cp.int64) - batch["start"].values.astype(cp.int64)

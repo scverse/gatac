@@ -105,9 +105,6 @@ def load_gene_annotation(
     """
     logger.info(f"Loading gene annotation from {gtf_path}")
 
-    # Transcripts only - SnapATAC2 always counts at transcript level
-    # then aggregates to gene level using MAX (for id_type="gene").
-    # We always need gene_name for gene-level aggregation.
     df = read_gtf(
         gtf_path,
         "transcript",
@@ -119,32 +116,21 @@ def load_gene_annotation(
         },
     )
 
-    # Set name/id based on id_type, and drop rows with missing name or id
     level = "gene" if id_type == "gene" else "transcript"
     df["name"], df["id"] = df[f"{level}_name"], df[f"{level}_id"]
     df["order"] = np.arange(len(df))
     df = df[df["name"].notna() & df["id"].notna()]
 
-    # Compute regulatory domain
-    # SnapATAC2 converts 1-based GTF to 0-based positions:
-    #   left = GTF_start - 1 (0-based start)
-    #   right = GTF_end - 1 (0-based position of last base)
-    # Then computes regulatory domain using these positions
     plus = (df["strand"] == "+").to_numpy()
     left = df["start"].to_numpy() - 1
     right = df["end"].to_numpy() - 1
     if include_gene_body:
-        # Domain = [TSS - upstream, TES + downstream]
-        # For + strand: TSS = left, TES = right
-        # For - strand: TSS = right, TES = left
         reg_start = np.where(plus, left - upstream, left - downstream)
         reg_end = np.where(plus, right + downstream, right + upstream)
     else:
-        # Domain = [TSS - upstream, TSS + downstream]
         reg_start = np.where(plus, left - upstream, right - downstream)
         reg_end = np.where(plus, left + downstream, right + upstream)
 
-    # gene_name is kept for the MAX aggregation across transcripts of a gene
     result = pd.DataFrame(
         {
             "chrom": df["chrom"].to_numpy(),
@@ -159,10 +145,8 @@ def load_gene_annotation(
         }
     )
 
-    # Deduplicate by (chrom, start, end, id) - transcripts with same region
     result = result.drop_duplicates(subset=["chrom", "start", "end", "id"], keep="first")
 
-    # Sort by chromosome and start position
     result = result.sort_values(["chrom", "start"], kind="stable", ignore_index=True)
 
     logger.info(f"Loaded {len(result):,} transcript regulatory domains (for {id_type}-level output)")
@@ -225,10 +209,8 @@ def create_gene_matrix_gpu(
     gene_metadata : cudf.DataFrame
         Metadata for genes
     """
-    # Convert gene regions to cudf for GPU processing
     gene_df = cudf.from_pandas(gene_regions)
 
-    # Get valid chromosomes (those in gene annotation, minus excluded ones)
     chrom_set = set(gene_df["chrom"].unique().to_arrow().to_pylist())
 
     if exclude_chroms is not None:
@@ -236,18 +218,16 @@ def create_gene_matrix_gpu(
             exclude_chroms = [exclude_chroms]
         chrom_set = chrom_set - set(exclude_chroms)
 
-    valid_chroms = sorted(chrom_set)  # Sort for reproducibility
+    valid_chroms = sorted(chrom_set)
 
     if len(valid_chroms) == 0:
         raise ValueError("No valid chromosomes in gene annotation after exclusion")
 
-    # Filter fragments to valid chromosomes
-    # Use categories to avoid ValueError in cudf if some valid_chroms are missing from fragments
+    # QUIRK(cuDF): filtering a categorical column raises ValueError if any queried value is absent.
     cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
     fetch_chroms = [c for c in valid_chroms if c in cats]
     fragments_for_counting = fragments_df[fragments_df["chrom"].isin(fetch_chroms)]
 
-    # Cell filtering (same logic as tile matrix)
     if cell_metadata is None:
         logger.debug("Filtering cells by unique fragment count")
         barcode_counts = fragments_for_counting.groupby("barcode", observed=True).agg({"count": ["sum", "size"]})
@@ -269,16 +249,14 @@ def create_gene_matrix_gpu(
             barcode_counts.columns = ["n_total", "n_unique"]
             barcode_counts = barcode_counts.reset_index()
 
-            # The counts' barcodes are categorical, and cuDF's isin of a string
-            # column against a categorical one matches nothing
+            # QUIRK(cuDF): isin of a string column against a categorical column matches nothing.
             valid_bc = barcode_counts[barcode_counts["n_unique"] >= min_fragments_per_cell]["barcode"]
             cell_metadata = cell_metadata[cell_metadata["barcode"].isin(valid_bc.astype(str))]
             cell_metadata = cell_metadata.merge(barcode_counts[["barcode", "n_unique"]], on="barcode", how="left")
 
         valid_barcodes = cell_metadata["barcode"]
 
-    # Filter fragments to valid barcodes and chromosomes
-    # Use categories to avoid ValueError in cudf
+    # QUIRK(cuDF): filtering a categorical column raises ValueError if any queried value is absent.
     barcode_cats = fragments_df["barcode"].dtype.categories.to_arrow().to_pylist()
     barcode_cat_pos = {b: i for i, b in enumerate(barcode_cats)}
     fetch_bc = [b for b in valid_barcodes.to_arrow().to_pylist() if b in barcode_cat_pos]
@@ -288,19 +266,16 @@ def create_gene_matrix_gpu(
     fetch_chroms = [c for c in valid_chroms if c in chrom_cats]
     fragments_df = fragments_df[fragments_df["chrom"].isin(fetch_chroms)]
 
-    # Cells sorted by barcode
     barcode_codes = fragments_df["barcode"].cat.codes.values
     barcode_list = sorted(barcode_cats[c] for c in cp.unique(barcode_codes).get().tolist())
     n_cells = len(barcode_list)
     logger.debug(f"Retained {n_cells} cells")
 
-    # Cell index of each fragment, through the categorical codes of its barcode
     code_to_cell = np.full(len(barcode_cats), -1, dtype=np.int32)
     code_to_cell[[barcode_cat_pos[b] for b in barcode_list]] = np.arange(n_cells, dtype=np.int32)
     frag_cells = cp.asarray(code_to_cell)[barcode_codes]
     del barcode_codes
 
-    # Fragments grouped by chromosome, each chromosome a contiguous slice
     chrom_codes = fragments_df["chrom"].cat.codes.values.astype(cp.int32)
     by_chrom = cp.argsort(chrom_codes)
     chrom_codes = chrom_codes[by_chrom]
@@ -312,14 +287,10 @@ def create_gene_matrix_gpu(
     del chrom_codes
     chrom_code = {c: i for i, c in enumerate(chrom_cats)}
 
-    # Filter and prepare gene data
     gene_df = gene_df[gene_df["chrom"].isin(valid_chroms)]
     gene_df = gene_df.reset_index(drop=True)
     gene_df["gene_idx"] = cp.arange(len(gene_df))
 
-    # Features as SnapATAC2 makes them: one per gene name (genes sharing a
-    # name are one feature) or per transcript ID, in order of first
-    # appearance in the annotation
     unique_features = (
         gene_df.groupby("feature")
         .agg({"order": "min"})
@@ -330,7 +301,6 @@ def create_gene_matrix_gpu(
     unique_features["final_feature_idx"] = cp.arange(len(unique_features))
     n_final_features = len(unique_features)
 
-    # Build gene_idx -> final_feature_idx mapping
     gene_to_final = gene_df[["gene_idx", "feature"]].merge(unique_features, on="feature", how="left")
 
     logger.debug(f"Computing matrix: {n_cells} cells × {n_final_features} features")
@@ -338,7 +308,6 @@ def create_gene_matrix_gpu(
     gene_to_feature = cp.empty(len(gene_df), dtype=cp.int32)
     gene_to_feature[gene_to_final["gene_idx"].values] = gene_to_final["final_feature_idx"].values
 
-    # Prepare chromosome-level gene data (sorted by start for searchsorted)
     chrom_gene_data = {}
     for chrom in valid_chroms:
         chrom_genes = gene_df[gene_df["chrom"] == chrom].sort_values("start").reset_index(drop=True)
@@ -349,10 +318,6 @@ def create_gene_matrix_gpu(
                 "indices": chrom_genes["gene_idx"].values,
             }
 
-    # One pass per chromosome over all cells. Transcripts are reduced to
-    # their feature by MAX (SnapATAC2's gene aggregation; a no-op when 'id'
-    # is the transcript), within each chromosome and then across them, for
-    # features with transcripts on several.
     chrom_feature_counts = []
     for chrom in valid_chroms:
         if chrom not in chrom_gene_data or chrom not in chrom_code:
@@ -377,8 +342,6 @@ def create_gene_matrix_gpu(
         )
         del transcript_counts
 
-    # CSR from the (cell, feature) pairs, sorted as int64 keys
-    # cell * n_features + feature on the GPU, in the smallest count dtype
     if chrom_feature_counts:
         feature_counts = cudf.concat(chrom_feature_counts, ignore_index=True)
         del chrom_feature_counts
@@ -397,7 +360,6 @@ def create_gene_matrix_gpu(
         cells = key // n_final_features
         matrix_dtype = optimize_sparse_matrix_dtype(int(counts.max()))
         indptr = cp.searchsorted(cells, cp.arange(n_cells + 1, dtype=cells.dtype))
-        # one index dtype for both arrays, as scipy picks it
         idx_dtype = np.int32 if max(len(key), n_final_features) <= np.iinfo(np.int32).max else np.int64
         matrix = sp.csr_matrix(
             (
@@ -411,10 +373,7 @@ def create_gene_matrix_gpu(
     else:
         matrix = sp.csr_matrix((n_cells, n_final_features), dtype=np.uint8)
 
-    # Prepare gene metadata (unique features): chrom, names, ID and strand of
-    # the feature's first transcript in the annotation, and the span of its
-    # transcripts' domains on that chromosome, the region whose fragments
-    # count for it. (groupby.first picked an arbitrary transcript.)
+    # QUIRK(cuDF): groupby.first picks an arbitrary transcript; pick min annotation order explicitly.
     first = gene_df.groupby("feature").agg({"order": "min"}).reset_index()
     gene_metadata = gene_df[["order", "feature", "chrom", "name", "id", "strand", "gene_name"]].merge(
         first, on=["feature", "order"]
@@ -435,7 +394,6 @@ def create_gene_matrix_gpu(
 
     logger.debug(f"Matrix: {n_cells} cells × {n_final_features} features, nnz: {matrix.nnz:,}")
 
-    # Prepare cell metadata
     barcode_to_idx = cudf.DataFrame({"barcode": cudf.Series(barcode_list), "cell_idx": cp.arange(n_cells)})
     cell_metadata = barcode_to_idx.merge(cell_metadata, on="barcode", how="left")
     cell_metadata = cell_metadata.sort_values("cell_idx").reset_index(drop=True)
@@ -492,8 +450,6 @@ def _count_fragment_gene_overlaps(
     if len(frag_starts) == 0 or len(gene_starts) == 0:
         return empty
 
-    # Segments [bounds[i], bounds[i + 1]); domain t covers segments
-    # first[t] .. last[t] - 1, listed per segment in cov_transcript
     gene_starts = cp.asarray(gene_starts, dtype=cp.int64)
     gene_ends = cp.asarray(gene_ends, dtype=cp.int64)
     bounds = cp.unique(cp.concatenate([gene_starts, gene_ends]))
@@ -522,13 +478,11 @@ def _count_fragment_gene_overlaps(
         s1 = segment_of(cp.asarray(frag_starts[lo:hi], dtype=cp.int64))
         s2 = segment_of(cp.asarray(frag_ends[lo:hi], dtype=cp.int64) - 1)
 
-        # The domains holding the start insertion
         hit = s1 >= 0
         key, n = cp.unique(cells[hit] * n_seg + s1[hit], return_counts=True)
         row, t = _expand_segments(key % n_seg, cov_ptr, cov_transcript)
         cell_parts, t_parts, n_parts = [(key // n_seg)[row]], [t], [n[row]]
 
-        # The domains holding the end insertion and not the start one
         hit = (s2 >= 0) & (s2 != s1)
         key, n = cp.unique((cells[hit] * (n_seg + 1) + s1[hit] + 1) * n_seg + s2[hit], return_counts=True)
         row, t = _expand_segments(key % n_seg, cov_ptr, cov_transcript)
@@ -581,12 +535,10 @@ def gene_matrix_to_anndata(
     """
     import scanpy as sc
 
-    # Matrix is already on CPU with optimal dtype
     obs = cell_metadata.to_pandas()
     obs.index = obs["barcode"].values
 
     var = gene_metadata.to_pandas()
-    # Gene names, or transcript IDs, as SnapATAC2 names its features
     var.index = var.pop("feature").values
 
     adata = sc.AnnData(X=matrix, obs=obs, var=var)
@@ -742,7 +694,6 @@ def make_gene_matrix(
     if output_path is not None:
         output_path = Path(output_path)
 
-    # Load gene annotation
     gene_regions = _cached_gene_annotation(
         str(gene_anno.resolve()),
         gene_anno.stat().st_mtime_ns,
@@ -757,7 +708,6 @@ def make_gene_matrix(
         transcript_id_key=transcript_id_key,
     )
 
-    # Load metrics if provided
     cell_metadata_input = read_metrics(metrics, gpu=True)
 
     logger.info(f"Processing {input_parquet.name}")
@@ -799,7 +749,6 @@ def make_gene_matrix(
         else:
             raise e
 
-    # Convert to AnnData
     adata = gene_matrix_to_anndata(matrix, cell_metadata, gene_metadata)
 
     total_time = time.perf_counter() - start_time

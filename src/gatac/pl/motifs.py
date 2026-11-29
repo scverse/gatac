@@ -61,7 +61,6 @@ def motif_enrichment(enrichment, top_motifs=10, max_cols=4, palette=None):
         axs[i].set_title(f"Motif enrichment in peaks {name}")
         axs[i].grid(False)
 
-    # Hide any unused subplots
     for j in range(i + 1, len(axs)):
         axs[j].axis("off")
 

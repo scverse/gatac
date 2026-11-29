@@ -49,7 +49,6 @@ def convert_command(args):
         logging.error("Give input files or --samples, not both")
         sys.exit(1)
 
-    # Expand inputs - support glob patterns
     input_paths = []
     for inp in args.input:
         if "*" in inp or "?" in inp:
@@ -70,7 +69,6 @@ def convert_command(args):
         logging.error("No input files found")
         sys.exit(1)
 
-    # Parquet inputs are written back to fragments TSV
     is_parquet = [p.suffix == ".parquet" for p in input_paths]
     if any(is_parquet):
         if not all(is_parquet):
@@ -197,11 +195,9 @@ def combine_command(args):
 
     from .pp.process import combine
 
-    # Expand inputs - support glob patterns
     input_paths = []
     for inp in args.input:
         if "*" in inp or "?" in inp:
-            # Glob pattern
             expanded = sorted(glob.glob(inp))
             if not expanded:
                 logging.warning(f"No files matched pattern: {inp}")
@@ -209,7 +205,6 @@ def combine_command(args):
         else:
             input_paths.append(inp)
 
-    # Validate inputs exist
     input_paths = [Path(p) for p in input_paths]
     for p in input_paths:
         if not p.exists():
@@ -335,7 +330,6 @@ def filter_command(args):
     """Handle 'gatac filter' subcommand."""
     import glob
 
-    # Expand inputs - support glob patterns
     input_paths = []
     for inp in args.input:
         if "*" in inp or "?" in inp:
@@ -346,7 +340,6 @@ def filter_command(args):
         else:
             input_paths.append(inp)
 
-    # Validate inputs exist
     input_paths = [Path(p) for p in input_paths]
     for p in input_paths:
         if not p.exists():
@@ -357,7 +350,6 @@ def filter_command(args):
         logging.error("No input files found")
         sys.exit(1)
 
-    # Handle metrics file
     metrics_path = None
     if args.metrics:
         metrics_path = Path(args.metrics)
@@ -365,7 +357,6 @@ def filter_command(args):
             logging.error(f"Metrics file not found: {metrics_path}")
             sys.exit(1)
 
-    # Determine output paths
     if args.output:
         if len(input_paths) > 1:
             logging.error("Cannot specify single output for multiple input files")
@@ -443,7 +434,6 @@ def main():
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # Convert subcommand
     convert_parser = subparsers.add_parser(
         "convert",
         help="Convert ATAC fragments TSV.GZ to Parquet, or Parquet back to TSV.GZ",
@@ -521,7 +511,6 @@ def main():
     )
     convert_parser.set_defaults(func=convert_command)
 
-    # Rename subcommand
     rename_parser = subparsers.add_parser(
         "rename",
         help="Set the barcode prefix of a fragment Parquet file (rewrites the footer only)",
@@ -534,7 +523,6 @@ def main():
     rename_parser.add_argument("-o", "--output", help="Write a copy with the new prefix instead of changing the input")
     rename_parser.set_defaults(func=rename_command)
 
-    # Tile subcommand
     tile_parser = subparsers.add_parser(
         "tile",
         help="Process fragments to tile matrix",
@@ -575,7 +563,6 @@ def main():
     _add_compression(tile_parser)
     tile_parser.set_defaults(func=tile_command)
 
-    # Combine subcommand
     combine_parser = subparsers.add_parser(
         "combine",
         help="Merge multiple h5ad files",
@@ -586,7 +573,6 @@ def main():
     _add_compression(combine_parser)
     combine_parser.set_defaults(func=combine_command)
 
-    # Metrics subcommand
     metrics_parser = subparsers.add_parser(
         "metrics",
         help="GPU-accelerated quality metrics (TSSe)",
@@ -607,7 +593,6 @@ def main():
     )
     metrics_parser.set_defaults(func=metrics_command)
 
-    # Filter subcommand
     filter_parser = subparsers.add_parser(
         "filter",
         help="GPU-accelerated filtering of fragment parquet files",
@@ -634,7 +619,6 @@ def main():
     filter_parser.add_argument("--batch-size", type=int, default=64, help="Number of parquet row groups per batch")
     filter_parser.set_defaults(func=filter_command)
 
-    # Gene subcommand
     gene_parser = subparsers.add_parser(
         "gene",
         help="Generate gene activity matrix from fragments",
@@ -663,7 +647,6 @@ def main():
     _add_compression(gene_parser)
     gene_parser.set_defaults(func=gene_command)
 
-    # Gene score subcommand (ArchR-style distance-weighted gene activity)
     genescore_parser = subparsers.add_parser(
         "genescore",
         help="Generate ArchR-style distance-weighted gene activity score matrix",
@@ -728,7 +711,6 @@ def main():
     _add_compression(genescore_parser)
     genescore_parser.set_defaults(func=genescore_command)
 
-    # Doublets subcommand
     doublets_parser = subparsers.add_parser(
         "doublets",
         help="Detect multiplet/doublet cells using the AMULET Poisson method (GPU)",
@@ -765,12 +747,10 @@ def main():
     )
     doublets_parser.set_defaults(func=doublets_command)
 
-    # Subcommands of installed extensions: entry points in the "gatac.cli" group
-    # name a function that adds its parsers to ``subparsers`` (see Extensions in the docs)
     for ep in entry_points(group="gatac.cli"):
         try:
             ep.load()(subparsers)
-        except Exception as e:  # noqa: BLE001 - a broken extension must not stop gatac
+        except Exception as e:  # noqa: BLE001
             print(f"WARNING: gatac extension {ep.name!r} ({ep.value}) could not add its commands: {e}", file=sys.stderr)
 
     args = parser.parse_args()
@@ -780,7 +760,6 @@ def main():
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as e:
-        # The message alone, or with -v the traceback, which bug reports need
         if args.verbose:
             logging.exception(f"gatac {args.command} failed")
         else:

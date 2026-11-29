@@ -48,11 +48,6 @@ logger = logging.getLogger(__name__)
 _ROW_GROUPS_PER_BATCH = 64
 
 
-# ---------------------------------------------------------------------------
-# Interval primitives (GPU, sort + cumsum)
-# ---------------------------------------------------------------------------
-
-
 def _check_bits(n_bits: int, what: str):
     if n_bits > 64:
         raise ValueError(f"Cannot pack {what} into 64-bit sort keys ({n_bits} bits needed)")
@@ -97,8 +92,6 @@ def _overlap_segments(
     cell_bits = max(1, int(cell.max()).bit_length())
     _check_bits(cell_bits + pos_bits + 1, "cell and position")
 
-    # Key: cell | position | is_start. Order within a position is irrelevant
-    # since events at the same position are collapsed.
     cell_key = cell.astype(cp.uint64) << np.uint64(pos_bits + 1)
     one = np.uint64(1)
     events = cp.concatenate(
@@ -114,14 +107,12 @@ def _overlap_segments(
     cell_pos = events >> one
     del events, delta
 
-    # Running sum after the last event of each distinct (cell, position)
     last = cp.empty(len(cell_pos), dtype=bool)
     last[:-1] = cell_pos[1:] != cell_pos[:-1]
     last[-1] = True
     running = running[last]
     cell_pos = cell_pos[last]
 
-    # Every cell ends at 0, so segments never cross a cell boundary.
     inside = running >= overlapthresh
     prev = cp.zeros_like(inside)
     prev[1:] = inside[:-1]
@@ -160,8 +151,6 @@ def _merge_intervals(start: cp.ndarray, end: cp.ndarray) -> tuple:
     pos_bits = max(1, int(end.max()).bit_length())
     _check_bits(pos_bits + 1 + idx_bits, "position and interval index")
 
-    # Key: position | is_end | interval index. Starts sort before ends at the
-    # same position, so touching intervals merge.
     one = np.uint64(1)
     shift = np.uint64(idx_bits)
     idx = cp.arange(n, dtype=cp.uint64)
@@ -195,14 +184,8 @@ def _hits_regions(
     """Mask of intervals intersecting any of the sorted, disjoint closed regions."""
     if len(region_start) == 0:
         return cp.zeros(len(start), dtype=bool)
-    # The candidate with the largest start <= end also has the largest end.
     idx = cp.searchsorted(region_start, end, side="right") - 1
     return (idx >= 0) & (region_end[cp.maximum(idx, 0)] >= start)
-
-
-# ---------------------------------------------------------------------------
-# Data loading
-# ---------------------------------------------------------------------------
 
 
 def _load_repeat_regions(repeat_filter: str | Path, chromosomes: list[str]) -> dict:
@@ -315,11 +298,6 @@ def _find_overlaps(
     return cp.concatenate(region_parts), cp.concatenate(cell_parts), n_regions, n_overlaps
 
 
-# ---------------------------------------------------------------------------
-# Poisson tests
-# ---------------------------------------------------------------------------
-
-
 def _infer_repeats(rowsum: np.ndarray, threshold: float) -> np.ndarray:
     """
     Infer repetitive regions via Poisson test on row sums.
@@ -348,10 +326,8 @@ def _get_doublets(colsum: np.ndarray, cell_ids: np.ndarray) -> pd.DataFrame:
     """
     doublet_mean = np.mean(colsum)
     doublet_probabilities = stats.poisson.sf(colsum, doublet_mean)
-    # A cell with no overlaps carries no multiplet evidence. Upstream AMULET's
-    # sf(0, mean) = 1 - exp(-mean) is ~1 at typical depths, but when almost no
-    # cell has an overlap (shallow samples) the mean collapses toward 0, every
-    # zero-overlap cell gets p ~= mean, and the whole sample is called doublets.
+    # QUIRK(AMULET): deviates from upstream AMULET, whose sf(0, mean) collapses toward 0 on
+    # shallow samples and calls every zero-overlap cell a doublet.
     doublet_probabilities[colsum == 0] = 1.0
     if doublet_mean < 1:
         logger.warning(
@@ -379,10 +355,6 @@ def _no_doublets(cell_ids: np.ndarray) -> pd.DataFrame:
         }
     )
 
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 _AUTOSOME_RE = re.compile(r"^chr\d+$")
 

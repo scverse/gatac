@@ -1,6 +1,5 @@
 """Genomic constants and chromosome sizes."""
 
-#: GRCh38 / hg38 chromosome sizes (Gencode v41).
 HG38 = {
     "chr1": 248956422,
     "chr2": 242193529,
@@ -27,8 +26,8 @@ HG38 = {
     "chrX": 156040895,
     "chrY": 57227415,
 }
+"""GRCh38 / hg38 chromosome sizes (Gencode v41)."""
 
-#: GRCh37 / hg19 chromosome sizes.
 HG19 = {
     "chr1": 249250621,
     "chr2": 243199373,
@@ -55,8 +54,8 @@ HG19 = {
     "chrX": 155270560,
     "chrY": 59373566,
 }
+"""GRCh37 / hg19 chromosome sizes."""
 
-#: GRCm39 / mm39 chromosome sizes (Gencode vM30).
 MM39 = {
     "chr1": 195154279,
     "chr2": 181755017,
@@ -80,8 +79,8 @@ MM39 = {
     "chrX": 169476592,
     "chrY": 91455967,
 }
+"""GRCm39 / mm39 chromosome sizes (Gencode vM30)."""
 
-#: GRCm38 / mm10 chromosome sizes (Gencode vM25).
 MM10 = {
     "chr1": 195471971,
     "chr2": 182113224,
@@ -105,6 +104,7 @@ MM10 = {
     "chrX": 171031299,
     "chrY": 91744698,
 }
+"""GRCm38 / mm10 chromosome sizes (Gencode vM25)."""
 
 GENOMES = {
     "hg38": HG38,

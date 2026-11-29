@@ -24,7 +24,7 @@ _require_rapids()
 import cupy as cp
 import numpy as np
 
-# Same algorithm as CuPy's non-CUB bincount kernel: one atomic add per input.
+# QUIRK(CuPy 14.0.1): unweighted cp.bincount hits CUB histogram crash above ~5M bins.
 _bincount_kernel = cp.ElementwiseKernel(
     "T x",
     "raw uint64 counts",
@@ -53,7 +53,6 @@ def bincount(x: cp.ndarray, minlength: int = 0) -> cp.ndarray:
     return counts.view(cp.int64)
 
 
-# Bytes per chunk of to_device
 _H2D_CHUNK = 64 << 20
 
 
