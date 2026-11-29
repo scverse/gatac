@@ -55,26 +55,21 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["bindetect", "bindetect_sites", "BINDetectResult", "SiteSet"]
 
-MOODS_WINDOW = 7  # MOODS.scan.Scanner(7)
-N_CHUNKS = 100  # BINDetect --split
-RAND_WINDOW = 200  # one background position per 200 bp of peak
+MOODS_WINDOW = 7
+N_CHUNKS = 100
+RAND_WINDOW = 200
 
 
 def _n_threads() -> int:
     return max(1, len(os.sched_getaffinity(0)))
 
 
-# =============================================================================
-# Motifs: TOBIAS-compatible matrices and MOODS thresholds
-# =============================================================================
-
-
 @dataclass
 class _Motif:
     id: str
     name: str
-    pfm: np.ndarray  # (4, length) probabilities, rows A C G T
-    n: int = 20  # nsites (TOBIAS default 20)
+    pfm: np.ndarray
+    n: int = 20
 
 
 def _read_meme(path: str | Path) -> list[_Motif]:
@@ -85,7 +80,7 @@ def _read_meme(path: str | Path) -> list[_Motif]:
     for line in open(path).read().split("\n") + [""]:
         if line.startswith("MOTIF"):
             if rows is not None:
-                assert cur is not None  # rows only start after a MOTIF line
+                assert cur is not None
                 cur.pfm = np.array(rows).T
                 motifs.append(cur)
                 rows = None
@@ -104,7 +99,7 @@ def _read_meme(path: str | Path) -> list[_Motif]:
             if re.match(r"^\s*(?![-\s]+)([\d\-\.\se\-]+?)$", line):
                 rows.append(list(map(float, line.split())))
             else:
-                assert cur is not None  # rows only start after a MOTIF line
+                assert cur is not None
                 cur.pfm = np.array(rows).T
                 motifs.append(cur)
                 rows = None
@@ -115,7 +110,7 @@ def _as_motifs(motifs) -> list[_Motif]:
     if isinstance(motifs, (str, Path)):
         return _read_meme(motifs)
     out = []
-    for m in motifs:  # gatac DNAMotif: pwm (length, 4), columns A C G T
+    for m in motifs:
         out.append(
             _Motif(
                 id=str(m.id),
@@ -174,7 +169,8 @@ def _threshold_from_p(pssm, bg, p, precision=2000.0):
     for i in range(n):
         for j in range(a):
             v = precision * pssm[j, i]
-            mat[j, i] = np.int64(v + 0.5) if pssm[j, i] > 0.0 else np.int64(v - 0.5)  # C cast truncates
+            # QUIRK(MOODS): match C cast truncation toward zero.
+            mat[j, i] = np.int64(v + 0.5) if pssm[j, i] > 0.0 else np.int64(v - 0.5)
     maxT = 0
     minV = np.iinfo(np.int64).max
     for i in range(n):
@@ -297,19 +293,18 @@ extern "C" __global__ void scan(const unsigned char* seq, const long long n, con
     if (p + L > n) return;
     for (int t = 0; t < L; t++) if (seq[p + t] > 3) return;
     if (L < 7) {
-        // MOODS scans windows of 7 inside each run of ACGT. A short motif is a hit at p when the
-        // window p..p+7 lies in the run, or, in the run's last 6 windows, when p + L < run end
-        // (strict). Runs shorter than 7 go through another code path, emulated on the host.
+        // QUIRK(MOODS): scans 7-bp windows inside ACGT runs, requiring strict p + L < run_end
+        // in the last 6 windows; runs shorter than 7 are handled on the host.
         int f = L;
         while (f < 7 && p + f < n && seq[p + f] <= 3) f++;
         if (f < 7) {
             int need = 7 - f, b = 0;
             while (b < need && p - 1 - b >= 0 && seq[p - 1 - b] <= 3) b++;
-            if (b < need) return;           // run shorter than 7: host
+            if (b < need) return;
             if (!(L < f)) return;
         }
     }
-    const double* M = mats + moff[k] * 4;   // column-major: M[col*4 + base]
+    const double* M = mats + moff[k] * 4;
     const int* ord = order + moff[k];
     double s = 0.0;
     for (int t = 0; t < L; t++) {
@@ -378,7 +373,7 @@ def _short_run_hits(
     if not short.any():
         return np.zeros(0, np.int32), np.zeros(0, np.int64), np.zeros(0)
     out_m, out_p, out_s = [], [], []
-    for lo, hi in ((0, n_mot), (n_mot, 2 * n_mot)):  # forward, reverse scanner
+    for lo, hi in ((0, n_mot), (n_mot, 2 * n_mot)):
         ks = np.arange(lo, hi)
         mlen = np.array([mats[k].shape[1] for k in ks])
         maxlen = mlen.max()
@@ -386,7 +381,7 @@ def _short_run_hits(
         for i, k in enumerate(ks):
             M[i, :, : mlen[i]] = mats[k]
         wp = np.array([orders[k][0] if mlen[i] > window else 0 for i, k in enumerate(ks)])
-        la0 = np.zeros(len(ks))  # lookahead_scores[0]
+        la0 = np.zeros(len(ks))
         for i, k in enumerate(ks):
             if mlen[i] > window:
                 tot = 0.0
@@ -413,7 +408,7 @@ def _short_run_hits(
             def code_at(w):
                 return tuple(int(seq[j]) if s0 <= j < e0 else 0 for j in range(w, w + window))
 
-            w = s0 - 1  # initial code: run + dummies, 0 on top
+            w = s0 - 1
             for i in range(s0, e0):
                 if window_scores(code_at(w))[2]:
                     w += 1
@@ -423,11 +418,6 @@ def _short_run_hits(
                         out_p.append(i)
                         out_s.append(sc[j])
     return np.array(out_m, np.int32), np.array(out_p, np.int64), np.array(out_s, np.float64)
-
-
-# =============================================================================
-# Site bookkeeping
-# =============================================================================
 
 
 @numba.njit(cache=True)
@@ -447,7 +437,8 @@ def _resolve_overlaps(gstart, chrom, start, end, score, keep):
             elif not keep[b]:
                 j += 1
             elif chrom[a] == chrom[b] and start[b] < end[a]:
-                if score[a] <= score[b]:  # scores.index(min(scores)) -> 0 on ties
+                # QUIRK(TOBIAS): scores.index(min(scores)) drops index 0 on equal scores.
+                if score[a] <= score[b]:
                     keep[a] = False
                 else:
                     keep[b] = False
@@ -494,7 +485,6 @@ def _count_overlaps(gstart, chrom, start, end, name, n_mot, ov, tot):
                     break
 
 
-# resolve_overlaps, one thread per loc-sorted (TF, chunk) group; groups are independent
 _resolve_kernel = cp.RawKernel(
     r"""
 extern "C" __global__ void resolve(const long long* gstart, const long long n_groups, const int* chrom,
@@ -516,7 +506,6 @@ extern "C" __global__ void resolve(const long long* gstart, const long long n_gr
     "resolve",
 )
 
-# count_overlaps pair scan, one thread per merged site; integer sums, so atomics keep it exact
 _count_kernel = cp.RawKernel(
     r"""
 extern "C" __global__ void count_ov(const long long n, const int* chunk, const int* chrom, const long long* ms,
@@ -536,8 +525,7 @@ extern "C" __global__ void count_ov(const long long n, const int* chunk, const i
     "count_ov",
 )
 
-# Python string order of "start_end" (TOBIAS groups sites by that id): 21 characters of 4 bits,
-# pad 0 < digits 1..10 < "_" 11, packed into two words compared high then low
+# QUIRK(TOBIAS): groups TFBS by Python string order of "start_end" (not numeric order).
 _strkey_kernel = cp.ElementwiseKernel(
     "int64 s, int64 e",
     "uint64 hi, uint64 lo",
@@ -574,7 +562,6 @@ def _round5(x: np.ndarray) -> np.ndarray:
     return r
 
 
-# Elements per chunk of the host-side elementwise steps over all sites (32 MB of float64)
 _CHUNK = 1 << 22
 
 
@@ -623,11 +610,6 @@ def _stable_order(*keys: cp.ndarray) -> cp.ndarray:
     return o
 
 
-# =============================================================================
-# Motif clustering (RegionCluster)
-# =============================================================================
-
-
 def _cluster_motifs(prefixes: list[str], ov: np.ndarray, tot: np.ndarray, threshold: float):
     """RegionCluster.cluster(threshold, "average"): returns {prefix: cluster name} and the distance matrix."""
     from scipy.cluster.hierarchy import linkage
@@ -665,11 +647,6 @@ def _cluster_motifs(prefixes: list[str], ov: np.ndarray, tot: np.ndarray, thresh
         for m in mem:
             name2cluster[names[m]] = "C_" + rep
     return name2cluster, pd.DataFrame(D, index=names, columns=names)
-
-
-# =============================================================================
-# Statistics (bindetect / bindetect_functions)
-# =============================================================================
 
 
 def _fast_rolling_mean(arr: np.ndarray, w: int) -> np.ndarray:
@@ -723,7 +700,7 @@ def _quantile_normalization(arrays: list[np.ndarray]) -> list[_ArrayNorm]:
             bounds = ((np.min(x), -np.inf, 0, 0), (np.max(x), np.inf, L_range, np.inf))
             popt, _ = curve_fit(_sigmoid, xv, yi, bounds=bounds)
             func = "sigmoid"
-        except Exception:  # noqa: BLE001 - as TOBIAS: a fit that fails falls back to a constant
+        except Exception:  # noqa: BLE001
             popt, func = np.mean(yi), "constant"
         out.append(_ArrayNorm(func, popt, np.min(x), np.max(x)))
     return out
@@ -766,18 +743,12 @@ def _sample_changes(n: int, bg_mean: float, bg_std: float) -> np.ndarray:
     """
     rs = np.random.RandomState(n)
     out = np.empty(100)
-    # bound memory (one chunk per thread of the pool); the stream stays continuous
     rows = max(1, min(100, 2_000_000 // max(n, 1)))
     for r0 in range(0, 100, rows):
         r1 = min(100, r0 + rows)
         s = (rs.standard_normal((r1 - r0) * n) * bg_std + bg_mean).reshape(r1 - r0, n)
         out[r0:r1] = (s.mean(axis=1) - bg_mean) / ((s.std(axis=1) + bg_std) / 2.0)
     return out
-
-
-# =============================================================================
-# Public API
-# =============================================================================
 
 
 @dataclass
@@ -897,7 +868,6 @@ def bindetect_sites(
     fai = fa.index
     pk = _merged_peaks(peaks, fai, tobias_compat)
 
-    # ---- merged peaks in loc_sort order; concatenated layout with one N after each peak ----
     corder = sorted(c for c in pk if len(pk[c]))
     if not corder:
         raise ValueError("no peaks")
@@ -921,11 +891,10 @@ def bindetect_sites(
     for ch, v in zip(b"ACGTacgt", [0, 1, 2, 3, 0, 1, 2, 3]):
         lut[ch] = v
     seq = lut[raw]
-    # get_gc_content per chunk (G/C = 1, A/T = 0, other = 0.5), mean over chunks
     w = np.isin(raw, np.frombuffer(b"GgCc", np.uint8)).astype(np.float64)
     w += 0.5 * (seq == 4)
     w[rstart + reg_len] = 0.0
-    cs = np.concatenate([[0.0], np.cumsum(w)])  # exact: sums of halves
+    cs = np.concatenate([[0.0], np.cumsum(w)])
     gcs = []
     for i0 in range(0, n_reg, per_chunk):
         i1 = min(i0 + per_chunk, n_reg)
@@ -935,7 +904,6 @@ def bindetect_sites(
     fa.close()
     T["layout"] = time.perf_counter() - t0
 
-    # ---- motifs ----
     t0 = time.perf_counter()
     mlist = _as_motifs(motifs)
     if not mlist:
@@ -952,7 +920,6 @@ def bindetect_sites(
     mlen = np.array([P.shape[1] for P in fwd])
     T["motifs"] = time.perf_counter() - t0
 
-    # ---- background positions: random.seed(reglen); random.sample(range(reglen), reglen // 200) ----
     cache = {}
     for L in np.unique(reg_len):
         random.seed(int(L))
@@ -960,7 +927,6 @@ def bindetect_sites(
     bg_rid = np.concatenate([np.full(len(cache[int(L)]), r) for r, L in enumerate(reg_len)])
     bg_pos = np.concatenate([reg_s[r] + cache[int(L)] for r, L in enumerate(reg_len)])
 
-    # ---- scan in motif batches; per batch, sites of a motif in TOBIAS loc order and resolve_overlaps ----
     t0 = time.perf_counter()
     t_scan = 0.0
     sm, sp, ss = _short_run_hits(seq, fwd + rev, ord_f + ord_r, np.concatenate([thr, thr]), n_mot)
@@ -990,8 +956,7 @@ def bindetect_sites(
             continue
         minus = hm >= nb
         mloc = (hm % nb).astype(cp.int64)
-        # TOBIAS appends sites per (peak, strand, motif, position); per motif and chunk it then
-        # loc-sorts them stably, i.e. by (layout position, strand)
+        # QUIRK(TOBIAS): stable loc-sort by (layout position, strand) before resolve_overlaps.
         o = cp.argsort((mloc << (hp_bits + 1)) | (hp << 1) | minus.astype(cp.int64))
         mloc, hp, hs, minus = mloc[o], hp[o], hs[o], minus[o]
         del o
@@ -999,7 +964,8 @@ def bindetect_sites(
         chrom = reg_c_d[rid]
         start = reg_s_d[rid] + (hp - rstart_d[rid])
         end = start + cp.asarray(mlen[m0:m1])[mloc]
-        score = _round5_dev(hs)  # round(match.score, 5)
+        # QUIRK(TOBIAS): rounds match scores to 5 decimals before overlap resolution.
+        score = _round5_dev(hs)
         del hp, hs
         gstart = _segments(mloc * (n_reg // per_chunk + 2) + rid // per_chunk)
         keep = cp.ones(len(mloc), cp.uint8)
@@ -1023,7 +989,6 @@ def bindetect_sites(
     T["scan"] = t_scan
     T["resolve"] = time.perf_counter() - t0 - t_scan
 
-    # ---- TFBS overlap between motifs per chunk (count_overlaps), for the motif clustering ----
     t0 = time.perf_counter()
     ov = np.zeros((n_mot, n_mot), np.int64)
     tot = np.zeros(n_mot, np.int64)
@@ -1032,13 +997,10 @@ def bindetect_sites(
         name_rank[sorted(range(n_mot), key=lambda i: prefixes[i])] = np.arange(n_mot)
         rel = S["start"] - reg_s_d[S["rid"]]
         L = S["end"] - S["start"]
-        # loc_sort by (chrom, start, end, name) within each chunk; peaks are in (chrom, start) order
         o = _stable_order(S["rid"].astype(cp.int64) * (1 << 27) + rel, L * n_mot + cp.asarray(name_rank)[S["motif"]])
         c, s, e, nm, rid = S["chrom"][o], S["start"][o], S["end"][o], S["motif"][o], S["rid"][o]
         chunk = (rid // per_chunk).astype(cp.int32)
         del o, rel, L, rid
-        # merge(name=True): a site joins the previous one if same chunk, chrom and name and it
-        # starts before the previous site's end; the merged region ends at its last member's end
         join = cp.zeros(len(s), cp.bool_)
         join[1:] = (chunk[1:] == chunk[:-1]) & (c[1:] == c[:-1]) & (nm[1:] == nm[:-1]) & (s[1:] < e[:-1])
         first = cp.flatnonzero(~join)
@@ -1055,7 +1017,6 @@ def bindetect_sites(
         del c, s, e, nm, chunk, join, first, last, ov_d, tot_d
     T["overlaps"] = time.perf_counter() - t0
 
-    # ---- final order: per motif by (chrom, start), as process_tfbs sorts its sites ----
     t0 = time.perf_counter()
     if S is None:
         S = {
@@ -1220,9 +1181,7 @@ def _tobias_site_order(sites: SiteSet, idx: np.ndarray | None = None) -> np.ndar
 
     n = len(sites.start) if idx is None else len(idx)
     out_t = np.int32 if n < 2**31 else np.int64
-    if any("_" in c for c in sites.chroms):  # a chrom name could prefix another's id
-        # The ids as strings on the device; cuDF compares them byte-wise, which is Python's
-        # order, and the row index as last key makes the sort stable.
+    if any("_" in c for c in sites.chroms):
         chrom = cudf.Series(np.asarray(sites.chroms, dtype=object)).take(to_device(col(sites.chrom)))
         key = chrom.reset_index(drop=True).str.cat(
             [cudf.Series(to_device(col(sites.start))).astype(str), cudf.Series(to_device(col(sites.end))).astype(str)],
@@ -1230,10 +1189,8 @@ def _tobias_site_order(sites: SiteSet, idx: np.ndarray | None = None) -> np.ndar
         )
         df = cudf.DataFrame({"m": to_device(col(sites.motif)), "k": key, "i": cp.arange(n)})
         return df.sort_values(["m", "k", "i"])["i"].values.astype(out_t).get()
-    # without "_" in names, "chrA_..." vs "chrB_..." is decided by chrA + "_" vs chrB + "_"
     rank = np.empty(len(sites.chroms), np.int64)
     rank[sorted(range(len(sites.chroms)), key=lambda i: sites.chroms[i] + "_")] = np.arange(len(sites.chroms))
-    # columns go to the device as stored and are widened there, with no host copies
     hi, lo = _strkey_kernel(to_device(col(sites.start)).astype(cp.int64), to_device(col(sites.end)).astype(cp.int64))
     chrom_rank = cp.asarray(rank)[to_device(col(sites.chrom))]
     return _stable_order(to_device(col(sites.motif)), chrom_rank, hi, lo).astype(out_t).get()
@@ -1352,8 +1309,6 @@ def bindetect(
     n_mot = len(mlist)
     off = sites.motif_offsets
 
-    # ---- footprint score at each background position (uncovered = 0, a bigwig gap); the sites
-    # come after the normalisation, which depends on the background only ----
     t0 = time.perf_counter()
     flay = tracks.layouts["footprint"]
     idx_bg = _layout_index_dev(flay, sites.chroms, to_device(sites.bg_chrom), to_device(sites.bg_pos))
@@ -1361,7 +1316,6 @@ def bindetect(
     del idx_bg
     T["footprints"] = time.perf_counter() - t0
 
-    # ---- normalisation, bound threshold, background log2FC ----
     t0 = time.perf_counter()
     if len(groups) > 1:
         norms = dict(zip(groups, _quantile_normalization([bg_raw[g] for g in groups])))
@@ -1386,8 +1340,6 @@ def bindetect(
         log2fc_params[(g1, g2)] = scipy.stats.norm.fit(l2[(l2 >= lo) & (l2 <= hi)])
     T["background"] = time.perf_counter() - t0
 
-    # ---- per-site scores, one group at a time (exp and log2 stay in NumPy: CUDA's differ in the
-    # last bit); the elementwise steps run in chunks, in place, to bound their temporaries ----
     t0 = time.perf_counter()
     chrom_d = to_device(sites.chrom)
     start_d = to_device(sites.start)
@@ -1398,18 +1350,18 @@ def bindetect(
     del chrom_d, mid_d
     cols = {}
     for g in groups:
-        # BINDetect writes "{:.5f}" of the bigwig value
+        # QUIRK(TOBIAS / CUDA math): BINDetect rounds bigwig values to 5 decimals, and exp/log2 stay on CPU
+        # because CUDA's implementations differ in the last bit.
         s = _round5_dev(_gather_dev(to_device(tracks.values["footprint"][g]), idx_site)).get()
         for a in range(0, len(s), _CHUNK):
             v = norms[g].normalize(s[a : a + _CHUNK])
-            v[~(v > 0)] = 0  # np.where(v > 0, v, 0)
+            v[~(v > 0)] = 0
             s[a : a + _CHUNK] = np.round(v, 5)
         cols[f"{g}_score"] = s
         cols[f"{g}_bound"] = (s > threshold).astype(np.int8)
     del idx_site
     T["site_table"] = time.perf_counter() - t0
 
-    # ---- per-TF summaries ----
     t0 = time.perf_counter()
     has = np.flatnonzero(np.diff(off) > 0)
     res = pd.DataFrame(
@@ -1433,24 +1385,19 @@ def bindetect(
     sampler = _sample_changes if tobias_compat else _sample_changes_exact_null
     order_all = None
     if tobias_compat and comps and len(sites.start):
-        # TOBIAS's site order within each motif is one total order for every comparison: sort all
-        # sites once and keep the included ones per comparison (the sort is stable, so this is
-        # the order of sorting them alone)
         order_all = _tobias_site_order(sites)
     for g1, g2 in comps:
         base = f"{g1}_{g2}"
         s1, s2 = cols[f"{g1}_score"], cols[f"{g2}_score"]
         included = (s1 > 0) | (s2 > 0)
-        l2 = _log2fc(s1, s2, pseudo)  # not kept: see BINDetectResult.site_log2fc
+        l2 = _log2fc(s1, s2, pseudo)
         if tobias_compat:
-            # groupby("peak_id") on "chrom_start_end" of the *TFBS*: one site per group, string order
             ii = order_all[included[order_all]] if order_all is not None else np.zeros(0, np.int64)
             obs_all, mm = l2[ii], sites.motif[ii]
             del ii
         else:
             inc = np.flatnonzero(included)
             if len(inc):
-                # mean log2FC per peak: sites of a motif in a peak are contiguous
                 key = sites.motif[inc].astype(np.int64) * (len(sites.peak_start) + 1) + sites.peak[inc]
                 seg = np.flatnonzero(np.concatenate([[True], key[1:] != key[:-1]]))
                 cnt = np.diff(np.append(seg, len(inc)))
@@ -1482,11 +1429,9 @@ def bindetect(
         ]
     T["per_tf"] = time.perf_counter() - t0
 
-    # ---- clusters and highlighting ----
     t0 = time.perf_counter()
     name2cluster, distances = _cluster_motifs(prefixes, sites.overlap, sites.overlap_total, cluster_threshold)
     if tobias_compat:
-        # TOBIAS replaces every prefix by its motif name inside each cluster name
         convert = [(p, m.name) for p, m in zip(prefixes, mlist)]
         renamed = {}
         for cname in set(name2cluster.values()):
@@ -1525,7 +1470,7 @@ def bindetect(
                 **cols,
             },
             copy=False,
-        )  # no consolidation copy of a table with 10^7+ rows
+        )
     T["total"] = sum(T.values())
     if verbose:
         logger.info("bindetect timings: " + ", ".join(f"{k} {v:.1f}s" for k, v in T.items()))

@@ -17,14 +17,14 @@ from .process import combine
 from .tile import make_tile_matrix
 from .tile_scan import build_tile_matrix, scan_tiles
 
-#: GRCh38 / hg38 chromosome sizes.
 HG38 = _HG38
-#: GRCh37 / hg19 chromosome sizes.
+"""GRCh38 / hg38 chromosome sizes."""
 HG19 = _HG19
-#: GRCm38 / mm10 chromosome sizes.
+"""GRCh37 / hg19 chromosome sizes."""
 MM10 = _MM10
-#: GRCm39 / mm39 chromosome sizes.
+"""GRCm38 / mm10 chromosome sizes."""
 MM39 = _MM39
+"""GRCm39 / mm39 chromosome sizes."""
 
 __all__ = [
     "make_tile_matrix",

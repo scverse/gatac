@@ -142,6 +142,7 @@ lint.select = [
   "C4",     # flake8-comprehensions
   "D",      # pydocstyle
   "E",      # Error detected by Pycodestyle
+  "ERA001", # eradicate: commented-out code
   "F",      # Errors detected by Pyflakes
   "I",      # isort
   "RUF100", # Report unused noqa directives

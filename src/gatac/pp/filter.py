@@ -99,15 +99,12 @@ def filter_fragments(
     """
     from .genome import get_chrom_sizes
 
-    # Get valid chromosomes from chrom_sizes
     valid_chroms = None
     if chrom_sizes is not None:
         if isinstance(chrom_sizes, str):
-            # String genome name (e.g., 'hg38')
             chrom_sizes_dict = get_chrom_sizes(chrom_sizes)
             valid_chroms = set(chrom_sizes_dict.keys())
         elif hasattr(chrom_sizes, "chrom_sizes"):
-            # Genome object with chrom_sizes attribute
             valid_chroms = set(chrom_sizes.chrom_sizes.keys())
         elif isinstance(chrom_sizes, dict):
             valid_chroms = set(chrom_sizes.keys())
@@ -115,7 +112,6 @@ def filter_fragments(
             raise ValueError("chrom_sizes must be a string (genome name), dict, or object with chrom_sizes attribute")
         logger.info(f"Filtering to {len(valid_chroms)} chromosomes: {sorted(valid_chroms)[:5]}...")
 
-    # Handle single vs multiple inputs
     if isinstance(input_parquet, (str, Path)):
         input_paths = [Path(input_parquet)]
         single_input = True
@@ -123,12 +119,10 @@ def filter_fragments(
         input_paths = [Path(p) for p in input_parquet]
         single_input = False
 
-    # Validate inputs exist
     for p in input_paths:
         if not p.exists():
             raise FileNotFoundError(f"Input file not found: {p}")
 
-    # Handle output paths
     if output_parquet is None:
         output_paths = [p.with_name(p.stem + "_filtered.parquet") for p in input_paths]
     elif isinstance(output_parquet, (str, Path)):
@@ -147,7 +141,6 @@ def filter_fragments(
         if len(prefixes) != len(input_paths):
             raise ValueError(f"Number of barcode prefixes ({len(prefixes)}) must match inputs ({len(input_paths)})")
 
-    # Load metrics if provided
     valid_barcodes = None
     metrics_df = read_metrics(metrics)
     if metrics_df is not None:
@@ -172,10 +165,6 @@ def filter_fragments(
     if valid_barcodes is not None and len(valid_barcodes) == 0:
         raise ValueError("No cells passed the filtering criteria")
 
-    # Each file is filtered and written on the GPU (cuDF reads, encodes and
-    # compresses it), a few files at a time from threads, so that one file's
-    # disk reads and writes overlap another's GPU work. Largest files first,
-    # so that they do not run alone at the end.
     order = sorted(range(len(input_paths)), key=lambda i: -input_paths[i].stat().st_size)
     with (
         async_memory_pool(),
@@ -247,14 +236,9 @@ def _filter_single_file_streaming(
     fragments = FragmentFile(input_path)
     chroms = sorted(valid_chroms) if valid_chroms is not None else None
 
-    # Counts on the kept chromosomes select the cells, and those of the kept
-    # cells are the output's barcode table: the writer needs no counting pass.
-    # Barcode names are matched on the GPU; only the kept ones reach the host.
     counts = fragments._id_counts(chroms=chroms)
     if valid_barcodes is None:
         keep = (counts["n_unique"] >= min_fragments_per_cell).to_numpy()
-    # Cells are matched on the input's names; the output stores them without
-    # the prefix, which goes to its footer
     names = fragments._gpu_barcodes().take(cp.asarray(counts["barcode_id"].to_numpy()))
     if valid_barcodes is not None:
         keep = names.isin(valid_barcodes).to_numpy()

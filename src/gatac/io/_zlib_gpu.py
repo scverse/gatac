@@ -13,9 +13,6 @@ from __future__ import annotations
 import numpy as np
 
 _SOURCE = r"""
-// out[c] = Adler-32 of src[c * chunk : (c + 1) * chunk]. With n = chunk,
-// a = 1 + sum x_i and b = n + sum (n - i) x_i (mod 65521); the raw sums fit
-// in 64 bits for chunks below about 380 MB.
 extern "C" __global__ void adler32_chunks(const unsigned char* __restrict__ src, long long chunk,
                                           unsigned int* __restrict__ out) {
     const long long c = blockIdx.x;
@@ -44,8 +41,6 @@ extern "C" __global__ void adler32_chunks(const unsigned char* __restrict__ src,
     }
 }
 
-// dst[off[c]:] = 0x78 0x01 | the size[c] Deflate bytes at ptrs[c] | adler[c] big-endian.
-// One block per chunk.
 extern "C" __global__ void zlib_frame(const unsigned long long* __restrict__ ptrs,
                                       unsigned char* __restrict__ dst, const long long* __restrict__ off,
                                       const long long* __restrict__ size,
@@ -67,8 +62,6 @@ extern "C" __global__ void zlib_frame(const unsigned long long* __restrict__ ptr
 }
 """
 
-# zlib header (CMF 0x78: Deflate, 32 KiB window; FLG 0x01: fastest level, no
-# dictionary, check bits) and Adler-32 trailer around each Deflate body
 ZLIB_FRAMING = 6
 
 _module = None

@@ -82,34 +82,26 @@ def _find_most_accessible_features_gpu(
     n = len(feature_count)
 
     if is_binary:
-        # For binary matrices: select top N most accessible features.
-        # argpartition is O(n) vs argsort's O(n log n) — meaningful for large genomes.
         n_to_select = min(total_features, n)
         if n_to_select < n:
-            # Partial sort: only the top-N need to be identified, not fully ordered
             partition_idx = cp.argpartition(feature_count, n - n_to_select)
             selected = partition_idx[n - n_to_select :]
         else:
             selected = cp.arange(n)
     else:
-        # For count matrices: first exclude zero-count features (matching SnapATAC2)
         sorted_indices = cp.argsort(feature_count)
-        # Find the first non-zero index in sorted order
         sorted_counts = feature_count[sorted_indices]
         nonzero_mask = sorted_counts > 0
         first_nonzero_idx = int(cp.argmax(nonzero_mask))
 
-        # Filter to non-zero features only
         nonzero_indices = sorted_indices[first_nonzero_idx:]
         n_nonzero = len(nonzero_indices)
 
-        # Apply quantile filtering on non-zero features only
         n_lower = int(filter_lower_quantile * n_nonzero)
         n_upper = int(filter_upper_quantile * n_nonzero)
 
         valid_range = nonzero_indices[n_lower : n_nonzero - n_upper]
 
-        # Select top N from valid range (reversed to get highest counts first)
         n_to_select = min(total_features, len(valid_range))
         selected = valid_range[-n_to_select:]
 
@@ -139,7 +131,6 @@ def _compute_feature_counts_gpu(X, chunk_size: int = 2000) -> cp.ndarray:
     n_features = X.shape[1]
 
     if isinstance(X, cusp.csr_matrix):
-        # Already on GPU — bincount is O(nnz) and avoids format conversion
         if X.data.dtype == cp.bool_:
             return bincount(X.indices, minlength=n_features).astype(cp.float32)
         else:
@@ -150,23 +141,18 @@ def _compute_feature_counts_gpu(X, chunk_size: int = 2000) -> cp.ndarray:
             )
     elif isinstance(X, cusp.csc_matrix):
         if X.data.dtype == cp.bool_:
-            # For CSC, column counts are directly encoded in indptr differences
             return cp.diff(X.indptr).astype(cp.float32)
         else:
             return cp.array(X.sum(axis=0)).ravel().astype(cp.float32)
     elif sp.issparse(X):
-        # CPU sparse: compute on CPU, transfer only the small result vector.
-        # This avoids shipping the full matrix over PCIe (critical for consumer GPUs).
         if not isinstance(X, sp.csr_matrix):
-            X = X.tocsr()  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC
+            X = X.tocsr()  # type: ignore[attr-defined]
         if X.data.dtype in (np.bool_, bool):
-            # np.bincount on indices alone — O(nnz), no data array needed
             counts = np.bincount(X.indices, minlength=n_features).astype(np.float32)
         else:
             counts = np.asarray(X.sum(axis=0)).ravel().astype(np.float32)
         return cp.asarray(counts)
     else:
-        # Dense array
         arr = X if isinstance(X, cp.ndarray) else cp.asarray(X)
         return arr.sum(axis=0).astype(cp.float32)
 
@@ -207,9 +193,9 @@ def _tile_stats_usable(adata) -> bool:
     if adata.isbacked:
         nnz = X.group["indptr"][-1] if hasattr(X, "group") else None
         return nnz is not None and int(nnz) == int(adata.var["n_cells"].sum())
-    if not sp.issparse(X) or X.nnz != int(adata.var["n_cells"].sum()):  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC
+    if not sp.issparse(X) or X.nnz != int(adata.var["n_cells"].sum()):  # type: ignore[attr-defined]
         return False
-    total = X.data.sum(dtype=np.float64)  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC
+    total = X.data.sum(dtype=np.float64)  # type: ignore[attr-defined]
     return bool(np.isclose(total, adata.var["count"].to_numpy(dtype=np.float64).sum(), rtol=0, atol=0.5))
 
 
@@ -271,7 +257,6 @@ def select_features(
     feature_counts = None
     if _tile_stats_usable(adata):
         logger.info("Using the tile statistics of var")
-        # every entry is 1 exactly when the counts equal the cell counts
         is_binary = bool((adata.var["count"] == adata.var["n_cells"]).all())
         feature_counts = cp.asarray(adata.var["count"].to_numpy(dtype=np.float64)).astype(cp.float32)
     elif adata.X is None:
@@ -284,7 +269,6 @@ def select_features(
     else:
         is_binary = None
 
-    # Detect if matrix is binary
     if is_binary is None:
         is_binary = _is_binary_matrix(adata.X)
     if is_binary:
@@ -292,13 +276,11 @@ def select_features(
     else:
         logger.info("Detected count matrix - using quantile-filtered selection")
 
-    # Compute feature counts
     logger.debug("Computing feature accessibility")
     if feature_counts is None:
         feature_counts = _compute_feature_counts_gpu(adata.X)
     logger.debug(f"Count range: {float(feature_counts.min()):.0f} - {float(feature_counts.max()):.0f}")
 
-    # Select features
     selected_indices = _find_most_accessible_features_gpu(
         feature_counts, filter_lower_quantile, filter_upper_quantile, n_features, is_binary=is_binary
     )
@@ -306,7 +288,6 @@ def select_features(
     n_selected = len(selected_indices)
     logger.debug(f"Selected {n_selected:,} features")
 
-    # Build selection mask on CPU — avoids a GPU alloc + PCIe round-trip
     selected_mask_cpu = np.zeros(adata.shape[1], dtype=bool)
     selected_mask_cpu[selected_indices.get()] = True
 

@@ -108,13 +108,11 @@ def _import_cugraph():
     """
     try:
         import cugraph
-    except ImportError as exc:  # pragma: no cover - depends on the environment
+    except ImportError as exc:  # pragma: no cover
         raise ImportError(_CUGRAPH_HINT) from exc
     return cugraph
 
 
-#: Seurat's ``FindNeighbors`` default tree count, and the value the
-#: measurements in :func:`snn_cluster` were taken at.
 _ANNOY_TREES = 50
 
 _ANNOY_HINT = (
@@ -153,7 +151,7 @@ def _knn_annoy(X: np.ndarray, k: int, *, random_state: int, n_trees: int = _ANNO
     """
     try:
         from annoy import AnnoyIndex
-    except ImportError as exc:  # pragma: no cover - depends on the environment
+    except ImportError as exc:  # pragma: no cover
         raise ImportError(_ANNOY_HINT) from exc
 
     Xh = np.ascontiguousarray(np.asarray(X, dtype=np.float32))
@@ -226,7 +224,7 @@ def snn_graph(
     del A
     cp.get_default_memory_pool().free_all_blocks()
 
-    # Jaccard, then prune. Seurat keeps weights strictly greater than `prune`.
+    # QUIRK(Seurat): keep SNN Jaccard weights strictly greater than prune.
     w = shared.data / (cp.float32(2 * k) - shared.data)
     keep = (w > cp.float32(prune)) & (shared.row != shared.col)
     graph = cusp.csr_matrix((w[keep], (shared.row[keep], shared.col[keep])), shape=(n, n))
@@ -242,7 +240,7 @@ def _communities(graph: cusp.csr_matrix, resolution: float, flavor: str, random_
     import cudf
 
     coo = graph.tocoo()
-    # upper triangle only; cuGraph symmetrises an undirected graph itself
+    # QUIRK(cuGraph): pass upper triangle only; cuGraph symmetrises an undirected graph itself.
     upper = coo.row < coo.col
     df = cudf.DataFrame(
         {
@@ -275,7 +273,6 @@ def _communities(graph: cusp.csr_matrix, resolution: float, flavor: str, random_
     vertex = parts["vertex"].to_numpy()
     partition = parts["partition"].to_numpy()
     labels[vertex] = partition
-    # cells pruned into isolation get their own singleton community
     orphan = np.where(labels < 0)[0]
     if orphan.size:
         labels[orphan] = partition.max() + 1 + np.arange(orphan.size)
@@ -315,7 +312,7 @@ def _reassign_small_clusters(
     Xg = cp.asarray(embedding, dtype=cp.float32)
     for cl in small:
         idxi = np.where(labels == cl)[0]
-        if idxi.size == 0:  # already absorbed
+        if idxi.size == 0:
             continue
         pool = np.where(labels != cl)[0]
         if pool.size == 0:
@@ -325,7 +322,7 @@ def _reassign_small_clusters(
         nn.fit(Xg[cp.asarray(pool)])
         _, nbr = nn.kneighbors(Xg[cp.asarray(idxi)])
         nbr = cp.asnumpy(nbr)
-        cand = labels[pool][nbr]  # (len(idxi), k)
+        cand = labels[pool][nbr]
         for row, cell in enumerate(idxi):
             vals, cnt = np.unique(cand[row], return_counts=True)
             labels[cell] = vals[np.argmax(cnt)]
@@ -520,8 +517,6 @@ def snn_cluster(
     if emb.ndim != 2:
         raise ValueError(f"embedding must be 2-D, got shape {emb.shape}.")
     if quantize is not None:
-        # see the `quantize` docstring: this is what makes the discrete output
-        # reproducible despite a nondeterministic eigensolver upstream
         emb = np.ascontiguousarray(np.round(emb, quantize).astype(np.float32))
     n = emb.shape[0]
     if n <= k:
@@ -529,14 +524,9 @@ def snn_cluster(
 
     graph = snn_graph(emb, k=k, prune=prune, knn=knn, random_state=random_state)
 
-    # cuGraph's `resolution` is not interchangeable with Seurat's on every
-    # graph. On a small dense SNN graph (measured: 643 cells, 264k edges) both
-    # its Louvain and its Leiden return *every node as its own community* at
-    # resolution 2 -- no merge improves modularity -- where Seurat's Louvain at
-    # the same nominal resolution finds a real partition. Left alone, the
-    # small-cluster pass below would then dissolve all of them and cascade into
-    # a single cluster, which looks like a plausible answer and is not one.
-    # So detect the degenerate case and back the resolution off, saying so.
+    # QUIRK(cuGraph): Louvain and Leiden return all-singleton communities on small dense SNN graphs
+    # at resolution 2 (where Seurat finds a partition), causing the outlier pass to collapse to 1 cluster;
+    # back off resolution when that happens.
     res = float(resolution)
     for attempt in range(max_resolution_retries + 1):
         labels = _communities(graph, res, flavor, random_state)

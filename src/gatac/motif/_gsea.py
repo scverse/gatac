@@ -56,15 +56,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-#: Target number of int32 elements in a (permutation × set × H_max) scoring
-#: block. Caps feature-set batch width so that very large sets do not blow up
-#: device memory; 64M elements is ~256 MB per intermediate.
 _SCORING_ELEM_BUDGET = 64_000_000
-
-
-# =============================================================================
-# Core GPU kernels
-# =============================================================================
 
 
 def _es_from_hits_gpu(
@@ -106,15 +98,12 @@ def _es_from_hits_gpu(
     ar = cp.arange(Hmax, dtype=cp.float32)[None, :]
     mask = ar < n_hits
 
-    # Padding-safe gather: index at 0 where masked out, then zero the weight.
     pos_safe = cp.where(mask, hit_pos, 0)
     w_h = weighted_metric[pos_safe] * mask
 
     n_r = cp.maximum(w_h.sum(axis=1, keepdims=True), 1e-10)
     cum = cp.cumsum(w_h, axis=1) / n_r
 
-    # Padded entries inherit the last real hit position, so their top_j
-    # duplicates top_{H-1} and cannot shift either extremum.
     last_j = (n_hits.astype(cp.int32) - 1).ravel()
     last_pos = hit_pos[cp.arange(hit_pos.shape[0]), last_j][:, None]
     pos_eff = cp.where(mask, hit_pos, last_pos).astype(cp.float32)
@@ -126,11 +115,6 @@ def _es_from_hits_gpu(
     top = cum - miss / denom
     bot = top - w_h / n_r
 
-    # RES at the final position, N-1. This is 0 whenever the hit weights sum
-    # to something positive (C_{H-1} = 1 and all N-H misses have accrued), but
-    # if N_R is 0 -- an all-zero metric, or a set whose members all have metric
-    # exactly 0 -- the normalisation is clamped, C_{H-1} = 0, and the tail
-    # falls to -1. It is a real position, so it must be an explicit candidate.
     tail = cum[:, -1] - 1.0
 
     max_body = top.max(axis=1)
@@ -143,9 +127,6 @@ def _es_from_hits_gpu(
     if not with_peaks:
         return es
 
-    # Sentinel n_hits means "the extremum is the tail at position N-1". Ties
-    # resolve to the earlier (body) candidate, matching np.argmax/argmin's
-    # first-occurrence semantics in the reference.
     tail_j = n_hits.ravel().astype(cp.int32)
     peak_j = cp.where(
         take_max,
@@ -179,37 +160,26 @@ def _enrichment_scores_gpu(
     """
     N = weighted_metric.shape[0]
 
-    # Number of hits per permutation → shape (n_perm, 1)
     n_hits = tag_indicators.sum(axis=1, keepdims=True)
     n_miss = N - n_hits
 
-    # Sum of weighted metric at hit positions → shape (n_perm, 1)
     sum_correl_tag = (tag_indicators * weighted_metric[None, :]).sum(axis=1, keepdims=True)
 
-    # Normalisation factors
     norm_tag = 1.0 / cp.maximum(sum_correl_tag, 1e-10)
     norm_no_tag = 1.0 / cp.maximum(n_miss, 1.0)
 
     no_tag = 1.0 - tag_indicators
 
-    # Per-position increment
     increments = tag_indicators * weighted_metric[None, :] * norm_tag - no_tag * norm_no_tag
 
-    # Running enrichment score = cumulative sum
     run_es = cp.cumsum(increments, axis=1)
 
-    # ES = max deviation from zero
     max_es = run_es.max(axis=1)
     min_es = run_es.min(axis=1)
 
     es = cp.where(cp.abs(max_es) > cp.abs(min_es), max_es, min_es)
 
     return es
-
-
-# =============================================================================
-# Permutation generation
-# =============================================================================
 
 
 def _permutation_pool_gpu(
@@ -247,11 +217,6 @@ def _permutation_pool_gpu(
         pool[start:end] = cp.argsort(keys, axis=1).astype(cp.int32)
         del keys
     return pool
-
-
-# =============================================================================
-# Statistical functions
-# =============================================================================
 
 
 def _normalize_es(
@@ -307,11 +272,8 @@ def _compute_fdr(
                (fraction of nes_observed >= NES among same-sign observed)
     """
     nes_observed = np.asarray(nes_observed, dtype=np.float64)
-    # Upcast the null once. A float64 probe against a float32 null makes
-    # searchsorted upcast the whole (n_sets * n_perm)-element array on every
-    # call; done per set that dominates the entire run once the sets number in
-    # the thousands. Probing in float32 instead would avoid the copy but round
-    # the search boundary, so pay the one-off cast and stay exact.
+    # QUIRK(numpy.searchsorted): a float64 probe against a float32 array upcasts the whole array
+    # on every call; upcast once to stay exact without O(n_sets * n_sets * n_perm) copies.
     nvals = np.sort(np.asarray(nesnull_concat, dtype=np.float64))
     nnes = np.sort(nes_observed)
 
@@ -345,11 +307,6 @@ def _compute_fdr(
     return fdrs
 
 
-# =============================================================================
-# Leading edge
-# =============================================================================
-
-
 def _leading_edge_from_peak(
     hit_indices: np.ndarray,
     es: float,
@@ -375,7 +332,7 @@ def _leading_edge_from_peak(
     if len(hit_indices) == 0:
         return hit_indices[:0]
 
-    if peak_j >= len(hit_indices):  # extremum at position N-1
+    if peak_j >= len(hit_indices):
         if es >= 0:
             return hit_indices
         return hit_indices[hit_indices >= n_features - 1]
@@ -387,11 +344,6 @@ def _leading_edge_from_peak(
     if peak_j > 0 and hit_indices[peak_j - 1] == hit_indices[peak_j] - 1:
         start = peak_j - 1
     return hit_indices[start:]
-
-
-# =============================================================================
-# Main GPU prerank function
-# =============================================================================
 
 
 def prerank_gpu(
@@ -476,18 +428,13 @@ def prerank_gpu(
             "NES, p-values and FDR are all defined against the null."
         )
 
-    # Build feature-name → index lookup
     feature_to_idx = {g: i for i, g in enumerate(feature_names)}
 
-    # Weight the metric: |r|^weight
     ranking_values = np.asarray(ranking_values, dtype=np.float64)
     weighted_metric_np = (np.abs(ranking_values) ** weight).astype(np.float32)
     weighted_metric_gpu = cp.asarray(weighted_metric_np)
 
-    # Filter feature sets and record their hit positions in the ranked list.
-    # ``set`` dedupes members repeated within a feature set, which would
-    # otherwise be double-counted in both the size filter and N_R.
-    valid_sets = []  # (name, hit_indices_np)
+    valid_sets = []
     for term, members in feature_sets.items():
         member_idx = sorted({feature_to_idx[g] for g in members if g in feature_to_idx})
         if min_size <= len(member_idx) <= max_size:
@@ -505,12 +452,6 @@ def prerank_gpu(
         f"(gs_batch={gs_batch_size}, perm_batch={perm_batch_size})"
     )
 
-    # -----------------------------------------------------------------
-    # Group feature sets into rectangular batches, sorted by size so that
-    # the padding needed to make a batch rectangular stays small. Batch
-    # width is capped so that the (permutation × set × H_max) scoring block
-    # stays within a fixed element budget regardless of set size.
-    # -----------------------------------------------------------------
     sizes = np.array([len(h) for _, h in valid_sets], dtype=np.int64)
     size_order = np.argsort(sizes, kind="stable")
 
@@ -518,7 +459,7 @@ def prerank_gpu(
     effective_gs_batch = min(gs_batch_size, n_sets)
     budget_cols = max(1, _SCORING_ELEM_BUDGET // effective_perm_batch)
 
-    batches = []  # (orig_indices, pos_gpu, pos_clamped_gpu, n_hits_gpu)
+    batches = []
     cursor = 0
     while cursor < n_sets:
         h_max = 0
@@ -532,7 +473,6 @@ def prerank_gpu(
         idxs = size_order[cursor : cursor + take]
         cursor += take
 
-        # Sentinel N sorts after every real position and is masked out.
         pos_np = np.full((take, h_max), N, dtype=np.int32)
         nh_np = np.empty((take, 1), dtype=np.float32)
         for k, i in enumerate(idxs):
@@ -545,14 +485,11 @@ def prerank_gpu(
             (
                 idxs,
                 pos_gpu,
-                cp.minimum(pos_gpu, N - 1),  # in-bounds gather index for the pool
+                cp.minimum(pos_gpu, N - 1),
                 cp.asarray(nh_np),
             )
         )
 
-    # -----------------------------------------------------------------
-    # Observed ES and leading-edge peak (unpermuted)
-    # -----------------------------------------------------------------
     all_es = np.empty(n_sets, dtype=np.float64)
     all_peak = np.empty(n_sets, dtype=np.int64)
     for idxs, pos_gpu, _pos_clamped, nh_gpu in batches:
@@ -560,10 +497,6 @@ def prerank_gpu(
         all_es[idxs] = cp.asnumpy(es_b)
         all_peak[idxs] = cp.asnumpy(peak_b)
 
-    # -----------------------------------------------------------------
-    # Permutation null: one device-resident permutation pool at a time,
-    # scored against every feature set before the next pool is drawn.
-    # -----------------------------------------------------------------
     esnull = np.empty((n_sets, permutation_num), dtype=np.float32)
     rs = cp.random.RandomState(seed)
 
@@ -576,8 +509,6 @@ def prerank_gpu(
         for idxs, _pos_gpu, pos_clamped, nh_gpu in batches:
             n_gs, h_max = pos_clamped.shape
 
-            # Where each set's members land under each permutation
-            # → (n_perm, n_gs, h_max)
             perm_pos = pool[:, pos_clamped]
             keep = cp.arange(h_max, dtype=cp.float32)[None, None, :] < nh_gpu[None, :, :]
             perm_pos = cp.where(keep, perm_pos, N)
@@ -594,9 +525,6 @@ def prerank_gpu(
         cp.get_default_memory_pool().free_all_blocks()
     progress.close()
 
-    # -----------------------------------------------------------------
-    # Per-feature-set statistics (CPU – negligible cost)
-    # -----------------------------------------------------------------
     all_nes = np.empty(n_sets, dtype=np.float64)
     all_pvals = np.empty(n_sets, dtype=np.float64)
     all_lead_edge: list[np.ndarray] = []
@@ -612,11 +540,9 @@ def prerank_gpu(
         nesnull_parts.append(nesnull)
         all_lead_edge.append(_leading_edge_from_peak(hit_idx, es_obs, int(all_peak[i]), N))
 
-    # FDR across all feature sets
     nesnull_concat = np.concatenate(nesnull_parts)
     fdrs = _compute_fdr(all_nes, nesnull_concat)
 
-    # Build results
     results = []
     for i, (term, hit_idx) in enumerate(valid_sets):
         results.append(
@@ -632,7 +558,6 @@ def prerank_gpu(
             }
         )
 
-    # Free GPU memory
     del weighted_metric_gpu, batches
     cp.get_default_memory_pool().free_all_blocks()
 

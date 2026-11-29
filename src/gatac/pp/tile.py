@@ -36,11 +36,6 @@ logger = logging.getLogger(__name__)
 _INTERVAL_FEATURE_PATTERN = r"^(?P<chrom>[^:;]+)[:;](?P<start>\d+)-(?P<end>\d+)$"
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-
 def _insertions_gpu(
     cell_idx: cp.ndarray,
     tile_offset: cp.ndarray,
@@ -62,16 +57,13 @@ def _insertions_gpu(
     if count is None:
         count = cp.ones(n, dtype=cp.uint8)
 
-    # Global tile indices for the two insertion sites
     tile_s = (tile_offset + start // tile_size).astype(cp.int32)
     tile_e = (tile_offset + cp.maximum((end - 1) // tile_size, 0)).astype(cp.int32)
     del start, end, tile_offset
 
-    # Fragments spanning two tiles contribute an insertion at each tile
     cross_idx = cp.where(tile_s != tile_e)[0]
     n_cross = len(cross_idx)
 
-    # Build COO arrays in one allocation
     total = n + n_cross
     all_rows = cp.empty(total, dtype=cp.int32)
     all_cols = cp.empty(total, dtype=cp.int32)
@@ -158,10 +150,6 @@ def _iter_slabs(
         yield r0, r1, rows, cols, data
 
 
-# Per-tile statistics stored in a tile matrix's var: sums over the cells of
-# the value each cell has in the tile (0 where it has none). With
-# uns["tile_stats"]["n_obs"], the number of cells they were summed over,
-# select_features uses them in place of the matrix.
 TILE_STATS = ("n_cells", "count", "count_sq")
 
 
@@ -211,7 +199,6 @@ def _csr_from_key_counts(
     if not data_parts:
         return sp.csr_matrix((n_cells, n_tiles), dtype=np.uint16)
     nnz = int(row_nnz.sum())
-    # one index dtype for both arrays, as scipy picks it
     idx_dtype: type[np.signedinteger] = np.int32 if max(nnz, n_tiles) <= np.iinfo(np.int32).max else np.int64
     indptr = np.zeros(n_cells + 1, dtype=idx_dtype)
     np.cumsum(row_nnz, out=indptr[1:])
@@ -249,7 +236,7 @@ def _build_tile_metadata_and_offsets(
     cudf→pandas conversion of the 6M-row var table later.
     """
     offsets: dict[str, int] = {}
-    chrom_list: list[np.ndarray] = []  # chrom name repeated per tile
+    chrom_list: list[np.ndarray] = []
     start_list: list[np.ndarray] = []
     end_list: list[np.ndarray] = []
     offset = 0
@@ -275,7 +262,6 @@ def _build_tile_metadata_and_offsets(
             "end": all_ends,
         }
     )
-    # Pre-build the var index (avoids doing it later in tile_matrix_to_anndata)
     tile_metadata.index = pd.Index(
         all_chroms_arr.astype(str) + ":" + all_starts.astype(str) + "-" + all_ends.astype(str)
     )
@@ -314,14 +300,12 @@ def _tile_cells(
     """
     barcode_counts = fragments.barcode_counts(chroms=all_chroms)[["barcode", "n_unique"]]
     if cell_meta_extra is not None:
-        # Restrict to candidate barcodes
         barcode_counts = barcode_counts[barcode_counts["barcode"].isin(set(cell_meta_extra["barcode"]))]
     barcode_counts = barcode_counts[barcode_counts["n_unique"] >= int(min_fragments_per_cell)]
     if len(barcode_counts) == 0:
         raise ValueError(f"No cells passed the min_fragments_per_cell filter in {fragments.path.name}.")
     cells = barcode_counts.sort_values("barcode").reset_index(drop=True)
     if cell_meta_extra is not None:
-        # Merge extra columns from provided metrics
         extra_cols = [c for c in cell_meta_extra.columns if c not in ("barcode", "n_unique")]
         if extra_cols:
             cells = cells.merge(cell_meta_extra[["barcode"] + extra_cols], on="barcode", how="left")
@@ -466,7 +450,7 @@ def _make_tile_matrix_from_interval_matrix(
     interval_adata = adata[:, feature_indices]
     matrix = interval_adata.X
     if sp.issparse(matrix):
-        matrix = matrix.tocsr()  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC
+        matrix = matrix.tocsr()  # type: ignore[attr-defined]
     else:
         matrix = sp.csr_matrix(np.asarray(matrix))
 
@@ -579,11 +563,6 @@ def _make_tile_matrix_from_interval_matrix(
     return adata
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
 def tile_matrix_to_anndata(
     matrix: sp.csr_matrix | cusp.csr_matrix | np.ndarray,
     cell_metadata: cudf.DataFrame,
@@ -611,9 +590,7 @@ def tile_matrix_to_anndata(
 
     logger.debug("Converting matrix to AnnData")
 
-    # Normalise to a scipy CSR matrix on the host
     if isinstance(matrix, cusp.csr_matrix):
-        # Legacy GPU path: pull data to host
         matrix_cpu = sp.csr_matrix(
             (
                 matrix.data.get().astype(np.uint16),
@@ -623,7 +600,6 @@ def tile_matrix_to_anndata(
             shape=matrix.shape,
         )
     elif sp.issparse(matrix):
-        # scipy-stubs narrow issparse to SparseABC, without the matrix attributes
         if matrix.dtype != np.uint16:  # type: ignore[attr-defined]
             matrix_cpu = matrix.astype(np.uint16)  # type: ignore[attr-defined]
         else:
@@ -631,7 +607,6 @@ def tile_matrix_to_anndata(
         if not isinstance(matrix_cpu, sp.csr_matrix):
             matrix_cpu = matrix_cpu.tocsr()
     else:
-        # Dense numpy or cupy array
         if hasattr(matrix, "get"):
             matrix = matrix.get()
         matrix_cpu = sp.csr_matrix(matrix.astype(np.uint16))
@@ -641,7 +616,7 @@ def tile_matrix_to_anndata(
 
     var = tile_metadata.to_pandas() if hasattr(tile_metadata, "to_pandas") else tile_metadata.copy()
     if var.index.dtype == object and ":" in str(var.index[0]):
-        pass  # index already set (e.g. from _build_tile_metadata_and_offsets)
+        pass
     else:
         var.index = var["chrom"].astype(str) + ":" + var["start"].astype(str) + "-" + var["end"].astype(str)
 
@@ -873,7 +848,6 @@ def _make_tile_matrix_one(
     n_cells = len(cell_meta_pd)
     logger.debug(f"Retained {n_cells:,} cells")
 
-    # Per (cell, tile) counts of each batch, kept on the GPU
     keys, counts = _stream_key_counts(
         fragments,
         list(cell_meta_pd["barcode"]),
@@ -885,7 +859,6 @@ def _make_tile_matrix_one(
         row_groups_per_batch,
     )
 
-    # The CSR matrix, built on the GPU and copied to the host once
     stats: dict = {}
     if keys:
         try:
@@ -898,7 +871,7 @@ def _make_tile_matrix_one(
                 count_strategy == "binarize",
             )
         except (MemoryError, RuntimeError):
-            # cupy's OutOfMemoryError and RMM's bad_alloc are MemoryErrors
+            # QUIRK(CuPy / RMM): OutOfMemoryError and RMM bad_alloc both subclass MemoryError.
             logger.warning("GPU OOM during sparse matrix assembly. Falling back to CPU assembly (this may be slow).")
             key = np.concatenate([k.get() for k in keys])
             count = np.concatenate([c.get() for c in counts])
@@ -923,7 +896,6 @@ def _make_tile_matrix_one(
     adata = tile_matrix_to_anndata(matrix, cell_meta_pd, tile_metadata)
     _set_tile_stats(adata, stats, n_cells)
 
-    # Save
     if resolved_output_path is not None:
         write_h5ad(adata, resolved_output_path, compression=compression)
         total_time = time.perf_counter() - start_time

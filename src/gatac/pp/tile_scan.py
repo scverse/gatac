@@ -229,7 +229,6 @@ def build_tile_matrix(
     if "tile_scan" not in tiles.uns:
         raise ValueError("`tiles` is not a scan_tiles result (no uns['tile_scan'])")
     scan = tiles.uns["tile_scan"]
-    # pandas obs and var, not the Dataset2D of a lazy AnnData
     assert isinstance(tiles.obs, pd.DataFrame) and isinstance(tiles.var, pd.DataFrame)
     tile_size = int(scan["tile_size"])
     chroms = list(scan["chroms"])
@@ -251,7 +250,6 @@ def build_tile_matrix(
     else:
         mask = np.asarray(features, dtype=bool)
     var = tiles.var.loc[mask].copy()
-    # Column of each kept tile in the full tiling; var may have been subset
     tile_ids = tile_metadata.index.get_indexer(var.index)
     if (tile_ids < 0).any():
         raise ValueError("Some tiles of `tiles.var` are not in the tiling of uns['tile_scan']")
@@ -264,7 +262,6 @@ def build_tile_matrix(
     obs = tiles.obs
     source = obs["source_file"].astype(str).to_numpy()
     files = {Path(p).name: p for p in scan["fragments"]}
-    # cells of each file, in obs order; files must be contiguous
     runs = np.flatnonzero(np.r_[True, source[1:] != source[:-1]])
     if len(set(source[runs])) != len(runs):
         raise ValueError("`tiles.obs` must keep the cells of each file together")
@@ -311,7 +308,6 @@ def build_tile_matrix(
                 np.concatenate(data_parts) if data_parts else np.zeros(0, np.uint16),
             )
 
-    # the statistics of var stay valid while every scanned cell is kept
     uns = {"tile_scan": dict(scan), "tile_stats": {"n_obs": int(scan["n_cells"])}}
     start_time = time.perf_counter()
     if output_path is None:
@@ -336,9 +332,6 @@ def build_tile_matrix(
         logger.info(f"Built {n_cells:,} cells × {n_kept:,} tiles ({time.perf_counter() - start_time:.1f}s)")
         return out
 
-    # Written as it is built. With every scanned cell kept, the tile
-    # statistics give the number of entries (uncompressed datasets are then
-    # contiguous); otherwise they are an upper bound.
     from gatac.io._csr_writer import CSRWriter
 
     output_path = Path(output_path)
@@ -346,13 +339,11 @@ def build_tile_matrix(
         raise ValueError("`tiles.var` has lost its 'n_cells' column from scan_tiles")
     upper = int(var["n_cells"].sum())
     exact = n_cells == int(scan["n_cells"])
-    # Written next to the output and moved onto it once complete: an error
-    # leaves an existing output as it was
     with (
         async_memory_pool(),
         CSRWriter(output_path, compression=compression, value_dtype=np.uint16, nnz=upper if exact else None) as writer,
     ):
-        for _, row_nnz, cols, data in file_parts():  # the files' cells, in obs order
+        for _, row_nnz, cols, data in file_parts():
             indptr = np.zeros(len(row_nnz) + 1, dtype=np.int64)
             np.cumsum(row_nnz, out=indptr[1:])
             writer.append(sp.csr_matrix((data, cols, indptr), shape=(len(row_nnz), n_kept)))

@@ -64,7 +64,7 @@ def qc_metrics(
     >>> fig = ga.pl.qc_metrics(metrics, tsse_threshold=5.0, n_unique_threshold=1000)
     """
     df = read_metrics(metrics)
-    assert df is not None  # None only for metrics=None
+    assert df is not None
 
     for col in ("tsse_score", "n_unique"):
         if col not in df.columns:
@@ -76,7 +76,6 @@ def qc_metrics(
 
     fig, axes = plt.subplots(1, 3, figsize=figsize)
 
-    # Panel 1: TSS enrichment score
     axes[0].hist(tsse, bins=bins, color="#2ea44f", edgecolor="none")
     axes[0].axvline(
         tsse_threshold,
@@ -89,7 +88,6 @@ def qc_metrics(
     axes[0].set_title("TSS enrichment")
     axes[0].legend()
 
-    # Panel 2: Unique fragment count
     axes[1].hist(log_unique, bins=bins, color="#0969da", edgecolor="none")
     axes[1].axvline(
         log_threshold,
@@ -101,7 +99,6 @@ def qc_metrics(
     axes[1].set_title("Fragment count")
     axes[1].legend()
 
-    # Panel 3: TSSe vs log10(n_unique) hexbin
     axes[2].hexbin(log_unique, tsse, gridsize=gridsize, cmap="YlOrRd", mincnt=1)
     axes[2].axvline(log_threshold, color="#d62728", linestyle="--")
     axes[2].axhline(tsse_threshold, color="#d62728", linestyle="--")

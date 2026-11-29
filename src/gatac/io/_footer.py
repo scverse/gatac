@@ -16,11 +16,10 @@ from pathlib import Path
 
 _MAGIC = b"PAR1"
 
-# Thrift compact protocol types
 _BOOL_TRUE, _BOOL_FALSE, _BYTE, _I16, _I32, _I64, _DOUBLE = 1, 2, 3, 4, 5, 6, 7
 _BINARY, _LIST, _SET, _MAP, _STRUCT = 8, 9, 10, 11, 12
 
-_KEY_VALUE_FIELD = 5  # FileMetaData.key_value_metadata
+_KEY_VALUE_FIELD = 5
 
 
 def _varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -73,7 +72,6 @@ def _list_header(buf: bytes, pos: int) -> tuple[int, int, int]:
 def _skip(buf: bytes, pos: int, ftype: int, in_collection: bool = False) -> int:
     """Position after a value of type ``ftype``."""
     if ftype in (_BOOL_TRUE, _BOOL_FALSE):
-        # A struct field's bool is in its type; a collection's takes a byte
         return pos + 1 if in_collection else pos
     if ftype == _BYTE:
         return pos + 1

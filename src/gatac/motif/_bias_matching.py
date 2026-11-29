@@ -159,20 +159,8 @@ def sample_bias_matched_indices(
 
     rng = np.random.default_rng() if rng is None else rng
 
-    # Break ties in bias space at random rather than by array position.
-    #
-    # `_query_bias_knn` returns a fixed number of neighbours, so whenever more
-    # candidates sit at the *same* bias value than the query asks for, it has to
-    # choose among equidistant ones - and both the cuML and the cKDTree backend
-    # resolve that by array position. Ties are the norm, not an edge case: a
-    # fixed-width peak set quantises GC content to (width + 1) distinct values,
-    # so a pool of 10^5-10^6 peaks collapses onto a few hundred levels and each
-    # tie group is easily an order of magnitude larger than `knn_neighbors`.
-    # Without this permutation the sampler draws only from whichever tie-group
-    # members happen to sit earliest in `candidate_bias`, which makes the output
-    # a function of the caller's ordering: hand it a pool sorted by p-value and
-    # the "matched background" is built preferentially from the most significant
-    # candidates, biasing every downstream enrichment toward the null.
+    # QUIRK(cuML / cKDTree): equidistant bias ties resolve by array position; permute first
+    # so quantized GC ties do not bias background sampling toward the caller's input order.
     permutation = rng.permutation(candidate_array.shape[0])
     candidate_array = candidate_array[permutation]
 
@@ -224,7 +212,6 @@ def sample_bias_matched_indices(
                 if available_indices.size == 0:
                     raise ValueError("No unused candidate items remain for unique sampling.")
 
-                # Rare fallback: exact search only when the local k-NN set is exhausted.
                 available_distances = np.linalg.norm(
                     candidate_array[available_indices] - bias_vector,
                     axis=1,
@@ -240,5 +227,4 @@ def sample_bias_matched_indices(
         if not replace:
             used_mask[sampled_indices[i]] = True
 
-    # `sampled_indices` addresses the permuted array; map back to caller order.
     return permutation[sampled_indices]

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _N_BUFFERS = 3
-_GZIP_DECLARED_LEVEL = 1  # the level HDF5 records for its deflate filter; it does not affect reading
+_GZIP_DECLARED_LEVEL = 1
 
 
 def _chunk_bound(chunk_bytes: int) -> int:
@@ -83,7 +83,7 @@ class _Child:
                 self._maps.append(m)
                 buf = np.frombuffer(m, np.uint8)
                 self.bufs.append(buf)
-                cp.cuda.runtime.hostRegister(buf.ctypes.data, cap, 0)  # fast device -> host copies
+                cp.cuda.runtime.hostRegister(buf.ctypes.data, cap, 0)
                 self._registered.append(buf.ctypes.data)
             child_in, parent_out = os.pipe()
             parent_in, child_out = os.pipe()
@@ -100,7 +100,6 @@ class _Child:
             self.conn_out = Connection(parent_out, readable=False)
             self.conn_in = Connection(parent_in, writable=False)
             self.expect("ready")
-            # the child has mapped the buffers: nothing is left in /dev/shm, whatever happens next
             for path in self._paths:
                 os.unlink(path)
             self._paths = []
@@ -126,23 +125,23 @@ class _Child:
                 self.free.append(msg[1])
             elif msg[0] == what:
                 return msg
-            else:  # pragma: no cover - protocol error
+            else:  # pragma: no cover
                 raise RuntimeError(f"CSRWriter: unexpected reply {msg[0]!r} from the writer process")
 
     def acquire(self) -> int:
         while not self.free:
             msg = self.recv()
-            if msg[0] != "free":  # pragma: no cover - protocol error
+            if msg[0] != "free":  # pragma: no cover
                 raise RuntimeError(f"CSRWriter: unexpected reply {msg[0]!r} from the writer process")
             self.free.append(msg[1])
         return self.free.pop()
 
     def send(self, *msg) -> None:
-        assert self.conn_out is not None  # until stop()
+        assert self.conn_out is not None
         try:
             self.conn_out.send(msg)
         except OSError:
-            while True:  # the child has gone: raise its error, or that it exited
+            while True:
                 self.recv()
 
     def stop(self) -> None:
@@ -152,10 +151,10 @@ class _Child:
         if self.proc is not None:
             try:
                 if self.proc.poll() is None:
-                    assert self.conn_out is not None  # set right after the process starts
+                    assert self.conn_out is not None
                     self.conn_out.send(("exit",))
                 self.proc.wait(timeout=60)
-            except Exception:  # noqa: BLE001 - whatever failed, the child is killed
+            except Exception:  # noqa: BLE001
                 self.proc.kill()
                 self.proc.wait()
             self.proc = None
@@ -188,7 +187,7 @@ class _Stream:
         self.pending: list = []
         self.n_pending = 0
         self.chunks_written = 0
-        self.n_written = 0  # uncompressed files
+        self.n_written = 0
 
     @property
     def path(self) -> str:
@@ -261,7 +260,7 @@ class CSRWriter:
         self._contiguous = compression is None and nnz is not None
         self._replacing: AbstractContextManager[Path] | None = None
         self._tmp: Path | None = None
-        self._h5: h5py.File | None = None  # the handle of the parent process (uncompressed files)
+        self._h5: h5py.File | None = None
         self._child: _Child | None = None
         self._child_open = False
         self._codec = None
@@ -273,27 +272,25 @@ class CSRWriter:
         self._finalized = False
         self._closed = False
 
-    # -- session -----------------------------------------------------------
-
     def __enter__(self) -> CSRWriter:
         self._replacing = replacing(self.output_path)
         self._tmp = self._replacing.__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> Literal[False]:
-        assert self._replacing is not None  # set by __enter__
+        assert self._replacing is not None
         error = exc
         if exc_type is None and not self._finalized:
             error = RuntimeError("CSRWriter: the block ended without finalize(); nothing was written")
         try:
             self._release()
-        except BaseException as e:  # noqa: BLE001 - kept and raised after the cleanup
+        except BaseException as e:  # noqa: BLE001
             if error is None:
                 error = e
         if error is None:
-            self._replacing.__exit__(None, None, None)  # publishes the file
+            self._replacing.__exit__(None, None, None)
             return False
-        self._replacing.__exit__(type(error), error, error.__traceback__)  # removes the temporary file
+        self._replacing.__exit__(type(error), error, error.__traceback__)
         if error is not exc:
             raise error
         return False
@@ -316,8 +313,6 @@ class CSRWriter:
         if self._closed or self._finalized:
             raise RuntimeError("CSRWriter: finalize() was called; no more blocks can be appended")
 
-    # -- blocks ------------------------------------------------------------
-
     def append(self, block) -> None:
         """
         Append the rows of ``block``, a scipy or cupy sparse matrix (converted to CSR).
@@ -329,7 +324,7 @@ class CSRWriter:
         self._check_open()
         on_gpu = False
         if sp.issparse(block):
-            block = block.tocsr()  # type: ignore[attr-defined]  # scipy-stubs narrow issparse to SparseABC, without tocsr
+            block = block.tocsr()  # type: ignore[attr-defined]
         else:
             try:
                 import cupyx.scipy.sparse as csp
@@ -380,7 +375,7 @@ class CSRWriter:
         for s in self._streams.values():
             self._create(group, s)
         if self.compression == "gzip":
-            self._h5.close()  # the writer process opens it
+            self._h5.close()
             self._h5 = None
 
     def _create(self, group, s: _Stream) -> None:
@@ -398,10 +393,10 @@ class CSRWriter:
         s = self._streams[key]
         if self.compression is None:
             values = values.get() if hasattr(values, "get") else values
-            assert self._h5 is not None  # open from _start on, uncompressed
+            assert self._h5 is not None
             d, n = self._h5[s.path], s.n_written
             if self._contiguous:
-                assert self.expected_nnz is not None  # contiguous needs nnz
+                assert self.expected_nnz is not None
                 if n + len(values) > self.expected_nnz:
                     raise ValueError(f"CSRWriter: more than the nnz={self.expected_nnz:,} entries given")
             else:
@@ -416,8 +411,6 @@ class CSRWriter:
         if s.n_pending * s.dtype.itemsize >= self.batch_bytes:
             self._flush(s, final=False)
 
-    # -- GPU compression ---------------------------------------------------
-
     def _flush(self, s: _Stream, final: bool) -> None:
         """Compress and send the complete chunks of ``s`` (with ``final``, also the last, zero-padded)."""
         import cupy as cp
@@ -428,7 +421,7 @@ class CSRWriter:
         s.pending = []
         n_full = len(vals) // s.elems
         k = n_full + (1 if final and len(vals) % s.elems else 0)
-        if k > n_full:  # the edge chunk is stored full size, zero padded, as HDF5 does
+        if k > n_full:
             padded = cp.zeros(k * s.elems, s.dtype)
             padded[: len(vals)] = vals
             body, rest = padded, vals[:0]
@@ -436,8 +429,6 @@ class CSRWriter:
             body, rest = vals[: n_full * s.elems], vals[n_full * s.elems :]
         per_batch = max(1, self.batch_bytes // self.chunk_bytes)
         if self._child is None:
-            # compressed batches are a fraction of their bound: a larger one is
-            # sent in several buffers
             need = _chunk_bound(self.chunk_bytes) * min(per_batch, max(k, self._pending_chunks()))
             self._child = _Child(min(need, max(_chunk_bound(self.chunk_bytes), self.batch_bytes // 6)))
         self._open_child()
@@ -452,7 +443,7 @@ class CSRWriter:
         return max((-(-s.n_pending // s.elems) for s in self._streams.values()), default=0)
 
     def _open_child(self) -> None:
-        assert self._child is not None  # started by _flush
+        assert self._child is not None
         if not self._child_open:
             self._child.send("open", str(self._tmp), {s.path: s.elems for s in self._streams.values()})
             self._child.expect("opened")
@@ -460,14 +451,15 @@ class CSRWriter:
 
     def _close_child_file(self) -> None:
         if self._child_open:
-            assert self._child is not None  # the open file belongs to the child
+            assert self._child is not None
             self._child.send("close")
             self._child.expect("closed")
             self._child_open = False
 
     def _encoder(self):
         if self._codec is None:
-            import cudf  # noqa: F401  # cuDF loads the libnvcomp it pins: before nvidia.nvcomp
+            # QUIRK(cuDF / nvCOMP): import cudf before nvidia.nvcomp so cuDF loads its pinned libnvcomp first.
+            import cudf  # noqa: F401
             import cupy as cp
 
             from .gpu_convert import _nvcomp
@@ -499,15 +491,14 @@ class CSRWriter:
         cb = s.elems * isz
         with stream:
             raw = vals.view(cp.uint8)
-            if isz > 1:  # HDF5's shuffle: byte b of every element of a chunk together
+            if isz > 1:
                 raw = cp.ascontiguousarray(raw.reshape(k, s.elems, isz).transpose(0, 2, 1)).reshape(-1)
             adler = _zlib_gpu.adler32_chunks(raw, cb, k)
             base = raw.data.ptr
             bodies = codec.encode(nvcomp.as_arrays([_DeviceSpan(base + i * cb, cb) for i in range(k)], stream.ptr))
             packed, offs, sizes = _zlib_gpu.zlib_frame(bodies, adler)
-            # into the shared buffers, at most one buffer per message
             child = self._child
-            assert child is not None  # started by _flush
+            assert child is not None
             cap = child.cap
             i = 0
             while i < k:
@@ -515,7 +506,7 @@ class CSRWriter:
                 while j < k and offs[j] + sizes[j] - offs[i] <= cap:
                     j += 1
                 n = int(offs[j - 1] + sizes[j - 1] - offs[i])
-                if n > cap:  # pragma: no cover - a chunk is never larger than its bound
+                if n > cap:  # pragma: no cover
                     raise RuntimeError(f"CSRWriter: a compressed chunk of {n:,} bytes exceeds the {cap:,}-byte buffers")
                 b = child.acquire()
                 packed[int(offs[i]) : int(offs[i]) + n].get(stream=stream, out=child.bufs[b][:n])
@@ -523,8 +514,6 @@ class CSRWriter:
                 child.send("batch", s.path, b, c0 + i, offs[i:j] - offs[i], sizes[i:j])
                 i = j
             del bodies, raw, packed
-
-    # -- value promotion ---------------------------------------------------
 
     def _promote(self, dtype) -> None:
         """Store the values in the wider ``dtype``, including those already written."""
@@ -536,14 +525,14 @@ class CSRWriter:
             n = s.n_written
             s.set_dtype(dtype, self.chunk_bytes)
             s.n_written = n
-            assert self._h5 is not None  # open from _start on, uncompressed
+            assert self._h5 is not None
             _widen(self._h5["X"], "data", dtype, (s.elems,))
             return
         import cupy as cp
 
         from ._h5counts import _inspect, _Reader
 
-        assert self._tmp is not None  # set by __enter__
+        assert self._tmp is not None
         n_written = s.chunks_written * s.elems
         old = cp.empty(n_written, dtype)
         self._close_child_file()
@@ -559,8 +548,6 @@ class CSRWriter:
             self._create(f["X"], s)
         s.pending = ([old] if n_written else []) + pending
         s.n_pending = sum(len(p) for p in s.pending)
-
-    # -- metadata ----------------------------------------------------------
 
     def finalize(self, *, obs, var, uns=None, **elems) -> None:
         """
@@ -598,7 +585,7 @@ class CSRWriter:
                 child.stop()
             self._h5 = h5py.File(self._tmp, "r+")
         h5 = self._h5
-        assert h5 is not None and self._tmp is not None  # opened above or by _start
+        assert h5 is not None and self._tmp is not None
         group = h5["X"]
         if not self._contiguous:
             for s in self._streams.values():
@@ -614,7 +601,6 @@ class CSRWriter:
         )
         h5.close()
         self._h5 = None
-        # obs, var, ... from an AnnData without X written alongside, so that X is never rewritten
         meta = self._tmp.with_name(self._tmp.name + ".meta.h5ad")
         try:
             ad.AnnData(obs=obs, var=var, uns=uns, **elems).write_h5ad(str(meta), compression=self.compression)

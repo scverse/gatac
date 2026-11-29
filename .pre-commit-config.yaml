@@ -35,6 +35,13 @@ repos:
         require_serial: true
         pass_filenames: false
         groups: [typecheck]
+      - id: check-comments
+        name: check-comments
+        entry: python3 ci/check_comments.py
+        language: system
+        types: [python]
+        files: ^(src/gatac/|ci/check_comments\.py)$
+        pass_filenames: false
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:

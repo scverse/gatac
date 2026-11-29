@@ -65,7 +65,6 @@ def combine(
         names = [str(p) for p in paths]
 
     logger.info(f"Combining {len(paths)} h5ad files")
-    # Features and cell names first, from each file's obs and var only
     var_names, cells = None, []
     for path, name in zip(paths, names):
         adata = ad.read_h5ad(path, backed="r")

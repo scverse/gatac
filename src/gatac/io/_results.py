@@ -19,7 +19,8 @@ _TMP_PREFIX = "__gatac_tmp_"
 def _write_elem():
     try:
         from anndata.io import write_elem
-    except ImportError:  # anndata < 0.11
+    except ImportError:
+        # QUIRK(anndata < 0.11): write_elem lived in anndata.experimental.
         from anndata.experimental import write_elem
     return write_elem
 

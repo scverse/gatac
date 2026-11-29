@@ -101,7 +101,6 @@ def combine_file_matrices(
 
     def rows(part: ad.AnnData, name: str) -> sp.csr_matrix:
         nonlocal var
-        # in-memory parts: pandas obs and var, not the Dataset2D of a lazy AnnData
         assert isinstance(part.var, pd.DataFrame) and isinstance(part.obs, pd.DataFrame)
         if var is None:
             var = part.var
@@ -110,7 +109,6 @@ def combine_file_matrices(
         obs = part.obs.copy()
         obs.insert(min(1, obs.shape[1]), "source_file", name)
         obs_parts.append(obs)
-        # the X union of AnnData includes backed and array API types an in-memory part does not have
         return sp.csr_matrix(part.X)  # type: ignore[arg-type]
 
     if output_path is None:
@@ -120,9 +118,6 @@ def combine_file_matrices(
 
     from gatac.io._csr_writer import CSRWriter
 
-    # Written next to the output and moved onto it once complete: an error in
-    # a later part (other features, shared cell names) leaves an existing
-    # output as it was
     with CSRWriter(output_path, compression=compression) as writer:
         n = 0
         for part, name in zip(parts, names):

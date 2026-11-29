@@ -44,13 +44,9 @@ _FILTER_DEFLATE, _FILTER_SHUFFLE = 1, 2
 _SUPPORTED_FILTERS: tuple[list[int], ...] = ([], [_FILTER_DEFLATE], [_FILTER_SHUFFLE, _FILTER_DEFLATE])
 _VALUE_DTYPES = {np.dtype(t) for t in (np.uint8, np.uint16, np.int32, np.float32)}
 _INT32_MAX = np.iinfo(np.int32).max
-_ZLIB_FRAMING = 6  # 2-byte header + 4-byte Adler-32 around the raw Deflate body
-_MIN_BLOCK_ENTRIES = 1 << 24  # entries per block over the GPU budget, at the least
+_ZLIB_FRAMING = 6
+_MIN_BLOCK_ENTRIES = 1 << 24
 
-
-# ---------------------------------------------------------------------------
-# kvikio and nvCOMP
-# ---------------------------------------------------------------------------
 
 _threads_set = False
 
@@ -58,7 +54,7 @@ _threads_set = False
 def _kvikio():
     """kvikio, with its thread pool sized to this process's CPUs unless ``KVIKIO_NTHREADS`` is set."""
     global _threads_set
-    # cuDF loads the libkvikio and libnvcomp it pins: import it first
+    # QUIRK(cuDF / kvikio / nvCOMP): import cudf first so it loads its pinned libkvikio and libnvcomp.
     import cudf  # noqa: F401
 
     try:
@@ -67,17 +63,11 @@ def _kvikio():
     except ModuleNotFoundError as e:
         raise ImportError(f"Reading h5ad files on the GPU needs kvikio, which is missing ({e}). {INSTALL_HINT}") from e
     if not _threads_set:
-        # cuDF's import leaves libkvikio at one thread; the environment
-        # variable is read only at libkvikio's first use, so it is set here
+        # QUIRK(kvikio): cuDF's import leaves libkvikio at one thread and KVIKIO_NTHREADS is read only at first use.
         if "KVIKIO_NTHREADS" not in os.environ:
             kvikio.defaults.set("num_threads", len(os.sched_getaffinity(0)))
         _threads_set = True
     return kvikio
-
-
-# ---------------------------------------------------------------------------
-# Dataset layouts
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -87,14 +77,14 @@ class _Layout:
     name: str
     dtype: np.dtype
     n: int
-    kind: str  # "empty", "contiguous", "chunked" or "compact"
-    offset: int = 0  # contiguous: byte offset of the first element
-    chunk_len: int = 0  # chunked: elements per chunk
-    chunk_offsets: np.ndarray | None = None  # chunked: file offset of chunk i, in logical order
-    chunk_sizes: np.ndarray | None = None  # chunked: stored bytes of chunk i
+    kind: str
+    offset: int = 0
+    chunk_len: int = 0
+    chunk_offsets: np.ndarray | None = None
+    chunk_sizes: np.ndarray | None = None
     compressed: bool = False
     shuffled: bool = False
-    values: np.ndarray | None = None  # compact: the values, read through h5py
+    values: np.ndarray | None = None
 
     def chunks(self) -> tuple[np.ndarray, np.ndarray]:
         """``chunk_offsets`` and ``chunk_sizes``, set for a chunked dataset."""
@@ -122,7 +112,6 @@ def _inspect(ds, name: str) -> _Layout:
         raise ValueError(f"{name} is stored in non-native byte order ({dtype.str}); rewrite the file with anndata")
     n = int(ds.shape[0])
     if n == 0:
-        # a valid empty dataset has no storage: offset None or no chunks
         return _Layout(name, dtype, 0, "empty")
     plist = ds.id.get_create_plist()
     if plist.get_external_count():
@@ -187,11 +176,6 @@ def _inspect(ds, name: str) -> _Layout:
     )
 
 
-# ---------------------------------------------------------------------------
-# Reading element ranges onto the GPU
-# ---------------------------------------------------------------------------
-
-
 class _Reader:
     """Reads element ranges of datasets of one file into device arrays, decoding on the GPU."""
 
@@ -230,7 +214,7 @@ class _Reader:
             self._read_contiguous(lay, e0, e1, dst)
         elif lay.kind == "chunked":
             self._read_chunked(lay, e0, e1, dst)
-        else:  # pragma: no cover - empty datasets are never read
+        else:  # pragma: no cover
             raise AssertionError(lay.kind)
 
     def _read_contiguous(self, lay: _Layout, e0: int, e1: int, dst) -> None:
@@ -239,7 +223,7 @@ class _Reader:
         isz = lay.dtype.itemsize
         stream = cp.cuda.get_current_stream()
         if dst.dtype == lay.dtype and dst.flags.c_contiguous:
-            # kvikio writes outside the stream: no queued kernel may still use this memory
+            # QUIRK(kvikio): pread writes outside the CUDA stream; sync so no queued kernel still uses dst.
             stream.synchronize()
             self._pread(dst, (e1 - e0) * isz, lay.offset + e0 * isz)
             return
@@ -247,7 +231,8 @@ class _Reader:
         stage = cp.empty(min(step, e1 - e0), lay.dtype)
         for a in range(e0, e1, step):
             b = min(a + step, e1)
-            stream.synchronize()  # the previous cast is done with ``stage``
+            # QUIRK(kvikio): sync before off-stream pread reuses stage after the previous cast.
+            stream.synchronize()
             self._pread(stage, (b - a) * isz, lay.offset + a * isz)
             dst[a - e0 : b - e0] = stage[: b - a]
         stream.synchronize()
@@ -281,7 +266,8 @@ class _Reader:
             offs = chunk_offsets[ca:cz]
             lo = int(offs.min())
             span = int((offs + chunk_sizes[ca:cz]).max()) - lo
-            stream.synchronize()  # the previous block's kernels are done with the pool's buffers
+            # QUIRK(kvikio): sync before allocating from the pool so off-stream pread does not race prior kernels.
+            stream.synchronize()
             comp = cp.empty(span, cp.uint8)
             self._pread(comp, span, lo)
             rel = offs - lo
@@ -292,7 +278,6 @@ class _Reader:
                 _copy_spans(comp, dec, rel, np.arange(k, dtype=np.int64) * cb, np.full(k, cb, np.int64))
             del comp
             if lay.shuffled:
-                # HDF5's shuffle stores byte b of every element of a chunk together
                 dec = cp.ascontiguousarray(dec.reshape(k, isz, L).transpose(0, 2, 1)).reshape(-1)
             vals = dec.view(lay.dtype)
             s, t = max(e0, ca * L), min(e1, cz * L)
@@ -319,7 +304,7 @@ class _Reader:
         trailer = comp[cp.asarray((rel + sizes - 4)[:, None] + np.arange(4))].get().astype(np.uint32)
         expected = (trailer[:, 0] << 24) | (trailer[:, 1] << 16) | (trailer[:, 2] << 8) | trailer[:, 3]
 
-        # nvCOMP wants each raw Deflate body 4-byte aligned: repack them
+        # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
         pay = sizes - _ZLIB_FRAMING
         aligned_off = np.zeros(k, np.int64)
         aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
@@ -343,7 +328,6 @@ class _Reader:
                 got = np.asarray(outs.buffer_sizes, np.int64)
                 ptrs = None
             else:
-                # nvCOMP 5: new output buffers, gathered into ``dec`` by pointer
                 base = aligned.data.ptr
                 views = [_DeviceSpan(base + o, p) for o, p in zip(aligned_off.tolist(), pay.tolist())]
                 outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
@@ -361,7 +345,8 @@ class _Reader:
                 (256,),
                 (cp.asarray(ptrs), dec, cp.asarray(out_off), cp.asarray(got), np.int64(k)),
             )
-            stream.synchronize()  # before nvCOMP's output buffers are freed
+            # QUIRK(nvCOMP 5): sync before releasing nvCOMP's own output buffers while copy_from_ptrs reads them.
+            stream.synchronize()
         del outs, aligned
         adler = _zlib_gpu.adler32_chunks(dec, cb, k).get()
         bad = np.flatnonzero(adler != expected)
@@ -370,15 +355,7 @@ class _Reader:
         return dec
 
 
-# ---------------------------------------------------------------------------
-# Row gather and column remap on the GPU
-# ---------------------------------------------------------------------------
-
 _GATHER_SOURCE = r"""
-// One warp per output row i: the entries of source row segment
-// [start[i], start[i] + len[i]) whose column remap[col] >= 0 (every one when
-// remap is null), in order. Count pass (dst_ptr null): count[i] = kept entries.
-// Write pass: copied to dst_*[dst_ptr[i] ...] with their new column numbers.
 template <typename T>
 __global__ void gather_rows(const T* __restrict__ src_data, const int* __restrict__ src_idx,
                             const long long* __restrict__ start, const long long* __restrict__ len,
@@ -430,11 +407,6 @@ def _gather_kernel(dtype):
     return _gather_module.get_function(f"gather_rows<{_CTYPES[np.dtype(dtype)]}>")
 
 
-# ---------------------------------------------------------------------------
-# Selections
-# ---------------------------------------------------------------------------
-
-
 def _positions(idx, n: int, what: str) -> np.ndarray | None:
     """Integer positions in ``range(n)`` selected by ``idx``; None for all of them in order."""
     if idx is None:
@@ -479,11 +451,6 @@ def _column_remap(cols: np.ndarray | None, n_cols: int):
     return cp.asarray(remap), int(cols.size)
 
 
-# ---------------------------------------------------------------------------
-# Opening a source
-# ---------------------------------------------------------------------------
-
-
 class _Matrix:
     """The CSR group ``key`` of an h5ad, from a path or a backed AnnData (view)."""
 
@@ -508,8 +475,9 @@ class _Matrix:
                 manager.open()
             h5 = manager._file
             if h5.mode == "r+":
-                h5.flush()  # kvikio reads the file through its own descriptor
-            assert source.filename is not None  # backed
+                # QUIRK(kvikio / h5py): kvikio reads through its own fd, so flush buffered h5py writes first.
+                h5.flush()
+            assert source.filename is not None
             self.path = Path(source.filename)
             if source.is_view:
                 self.rows, self.cols = source._oidx, source._vidx
@@ -528,7 +496,6 @@ class _Matrix:
         n_rows, n_cols = self.shape
         if n_rows > _INT32_MAX or n_cols > _INT32_MAX:
             raise ValueError(f"{self.path}:{key} has more than 2**31 - 1 rows or columns")
-        # (1) shape and indptr
         self.indptr_dtype = group["indptr"].dtype
         indptr = group["indptr"][()].astype(np.int64, copy=False)
         nnz = int(group["data"].shape[0])
@@ -542,7 +509,6 @@ class _Matrix:
         if group["indices"].shape != (nnz,):
             raise ValueError(f"{self.path}:{key} has {group['indices'].shape} indices for {nnz:,} values")
         self.indptr, self.nnz = indptr, nnz
-        # (2) empty arrays need no storage; (3) the rest is checked before any read
         self.data = _inspect(group["data"], f"{key}/data")
         self.indices = _inspect(group["indices"], f"{key}/indices")
         if self.indices.dtype.kind not in "iu":
@@ -562,9 +528,9 @@ class _Matrix:
 
 
 class _Selection(NamedTuple):
-    starts: np.ndarray  # source entry of each output row
-    lens: np.ndarray  # source entries of each output row
-    remap: object  # cupy int32 column remap, or None
+    starts: np.ndarray
+    lens: np.ndarray
+    remap: object
     n_cols: int
 
 
@@ -658,7 +624,6 @@ def _row_blocks(starts: np.ndarray, lens: np.ndarray, max_entries: int) -> Itera
 
     a = 0
     while a < n:
-        # the most rows whose output alone fits, then split by their source span
         b = max(a + 1, int(np.searchsorted(cum, cum[a] + max_entries // 2, side="right")) - 1)
         b = min(b, n)
         yield from split(a, b)
@@ -696,7 +661,7 @@ def read_whole(
     reader = None if nnz == 0 else _Reader(m.path, block_bytes=read_block_bytes, max_decoded_bytes=max_decoded_bytes)
 
     def read(a: int, b: int, d, i) -> None:
-        assert reader is not None  # called only when nnz > 0
+        assert reader is not None
         reader.read(m.data, a, b, d)
         reader.read(m.indices, a, b, i)
         if int(i.min()) < 0 or int(i.max()) >= n_cols:
@@ -717,7 +682,6 @@ def read_whole(
                 read(0, nnz, data, indices)
             return cusp.csr_matrix((data, indices, cp.asarray(m.indptr.astype(np.int32))), shape=m.shape)
 
-        # one index dtype for indices and indptr, as the scipy constructor chooses it
         idx = np.dtype(np.int32 if max(n_rows, n_cols, nnz) <= _INT32_MAX else np.int64)
         data, indices = np.empty(nnz, stored), np.empty(nnz, idx)
         if nnz:
@@ -735,7 +699,6 @@ def read_whole(
     finally:
         if reader is not None:
             reader.close()
-    # assigned rather than passed to the constructor, which would scan the arrays to choose idx again
     X = sp.csr_matrix((n_rows, n_cols), dtype=stored)
     X.data, X.indices, X.indptr = data, indices, m.indptr.astype(idx)
     return X
@@ -792,7 +755,7 @@ def open_counts(
         X = source.layers[key.removeprefix("layers/")] if key != "X" else source.X
         r = _positions(rows, source.n_obs, "row")
         c = _positions(features, source.n_vars, "column")
-        X = sp.csr_matrix(X)  # type: ignore[arg-type]  # any array anndata holds, scipy-stubs list fewer
+        X = sp.csr_matrix(X)  # type: ignore[arg-type]
         X = X if r is None else X[r]
         X = X if c is None else X[:, c]
         return StreamedCounts(X, chunk_size, memory_fraction)
@@ -804,8 +767,6 @@ def open_counts(
         src_entries = int((sel.starts + sel.lens).max() - sel.starts.min()) if n_out else 0
         out_entries = int(sel.lens.sum())
         entry = m.value_dtype.itemsize + 4
-        # the matrix's share of the GPU; the decode buffers (read_block_bytes,
-        # max_decoded_bytes) are transient and come from the rest
         budget = memory_fraction * _free_gpu_bytes()
         gathered = sel.remap is not None or not _in_order(sel.starts, sel.lens)
         if m.nnz == 0 or out_entries == 0:
@@ -821,7 +782,6 @@ def open_counts(
                     f"Read {m.path.name}:{key} onto the GPU: {shape[0]:,} × {shape[1]:,}, {len(data):,} entries"
                 )
                 return StreamedCounts.from_arrays(indptr, data, indices, shape, chunk_size, memory_fraction)
-            # over the GPU budget: block by block into host memory
             data = np.empty(out_entries, m.value_dtype)
             indices = np.empty(out_entries, np.int32)
             counts = np.empty(n_out, np.int64)
@@ -869,9 +829,9 @@ class RowChunk(NamedTuple):
 
     start: int
     stop: int
-    data: Any  # cupy array: values as stored (uint8, uint16, int32 or float32)
-    indices: Any  # cupy int32
-    indptr: Any  # cupy int64, from 0
+    data: Any
+    indices: Any
+    indptr: Any
     n_cols: int
 
 

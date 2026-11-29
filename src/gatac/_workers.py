@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import os
 
-# Files processed at once by default: more than 4 used more GPU memory without
-# being faster, for the GPU import as for compute_metrics + filter_fragments.
 MAX_DEFAULT_WORKERS = 4
 
 

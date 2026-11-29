@@ -47,9 +47,10 @@ def _run(code: str) -> subprocess.CompletedProcess:
 def test_submodules_are_imported_on_first_use():
     out = _run(
         "import sys, gatac\n"
-        "assert 'gatac.pp' not in sys.modules and 'cudf' not in sys.modules\n"
+        "assert 'gatac.pp' not in sys.modules and 'cudf' not in sys.modules and 'cugraph' not in sys.modules\n"
         "from gatac import io\n"
         "assert gatac.pp.combine and 'gatac.pp' in sys.modules and io is gatac.io\n"
+        "assert 'cugraph' not in sys.modules\n"
         "assert {'io', 'pp', 'gpu'} <= set(dir(gatac))"
     )
     assert out.returncode == 0, out.stderr

@@ -36,6 +36,5 @@ uv.lock
 *.parquet
 *.csv
 *.h5ad
-AGENTS.md
 GEMINI.md
 agents/

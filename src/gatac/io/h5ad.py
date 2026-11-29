@@ -63,10 +63,11 @@ def read_h5ad(
             raise ValueError("anndata reads this file (backed or with its own arguments): to_gpu does not apply")
         return ad.read_h5ad(filename, backed=backed, **kwargs)
 
+    # QUIRK(anndata < 0.11): read_dispatched moved between anndata.experimental and anndata.io.
     try:
         from anndata.experimental import read_dispatched
-    except ImportError:  # pragma: no cover - anndata moved it
-        from anndata.io import read_dispatched  # type: ignore[attr-defined,no-redef]  # only in other anndata versions
+    except ImportError:  # pragma: no cover
+        from anndata.io import read_dispatched  # type: ignore[attr-defined,no-redef]
 
     from . import _h5counts
 
@@ -86,11 +87,11 @@ def read_h5ad(
         return func(elem)
 
     with h5py.File(filename, "r") as f:
+        # QUIRK(anndata < 0.7): pre-0.7 h5ad files lack encoding-type="anndata" on the root group.
         if f.attrs.get("encoding-type") != "anndata":
-            # written before anndata 0.7: anndata's own reader handles its layout
             return ad.read_h5ad(filename)
         adata = read_dispatched(f, callback)
-    assert isinstance(adata, ad.AnnData)  # the root group of an h5ad file is an AnnData
+    assert isinstance(adata, ad.AnnData)
     return adata
 
 

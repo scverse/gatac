@@ -29,11 +29,8 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Bytes scanned at a time when building an index
 _CHUNK = 1 << 26
 
-# Decompressed copies of gzipped FASTA files, for the life of the process:
-# (resolved path, size, mtime) -> (plain copy, its index)
 _PLAIN_COPIES: dict = {}
 _PLAIN_LOCK = threading.Lock()
 _PLAIN_DIR = None
@@ -156,7 +153,6 @@ class Fasta:
             if e == s:
                 out.append("")
                 continue
-            # one contiguous block of the file, line ends removed
             seq = self._map()[off + (s // lb) * lw + s % lb : off + (e // lb) * lw + e % lb].tobytes()
             if lw != lb:
                 seq = seq.replace(b"\n", b"").replace(b"\r", b"")
@@ -205,14 +201,13 @@ def _load_index(fasta: Path) -> dict[str, tuple[int, int, int, int]]:
             index[fields[0]] = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
         return index
     index = _build_index(fasta)
-    tmp = fai.with_name(f"{fai.name}.{os.getpid()}.tmp")  # readers never see a partial index
+    tmp = fai.with_name(f"{fai.name}.{os.getpid()}.tmp")
     try:
         with open(tmp, "w") as f:
             f.writelines(f"{c}\t{n}\t{o}\t{lb}\t{lw}\n" for c, (n, o, lb, lw) in index.items())
         os.replace(tmp, fai)
     except OSError as e:
-        # Not only missing_ok: in a read-only directory, gVisor (Modal) refuses the
-        # unlink of a missing file with EACCES, and that must not hide the fallback
+        # QUIRK(gVisor / Modal): unlinking a missing file in a read-only dir raises EACCES, not FileNotFoundError.
         with contextlib.suppress(OSError):
             tmp.unlink()
         logger.info(f"Could not write {fai} ({e}); the index is kept in memory")
@@ -227,7 +222,6 @@ def _build_index(fasta: Path) -> dict[str, tuple[int, int, int, int]]:
     nl = np.concatenate(
         [np.flatnonzero(mm[i : i + _CHUNK] == 10) + i for i in range(0, n, _CHUNK)] + [np.zeros(0, np.int64)]
     )
-    # line k is [ls[k], le[k]), without its "\n"
     ls = np.concatenate([[0], nl + 1])
     le = np.append(nl, n)
     del nl
@@ -247,7 +241,7 @@ def _build_index(fasta: Path) -> dict[str, tuple[int, int, int, int]]:
         if len(filled) == 0:
             index[name] = (0, int(ls[a]) if a < len(ls) else n, 0, 0)
             continue
-        b = a + filled[-1] + 1  # trailing blank lines are not sequence
+        b = a + filled[-1] + 1
         lb = int(bases[a])
         lw = int(ls[a + 1] - ls[a]) if b - a > 1 else lb + 1 + int(cr[a])
         if (bases[a : b - 1] != lb).any() or bases[b - 1] > lb or (np.diff(ls[a:b]) != lw).any():

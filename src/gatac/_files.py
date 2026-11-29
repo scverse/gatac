@@ -32,7 +32,6 @@ def replacing(output_path: str | Path) -> Iterator[Path]:
     exists, is left as it was: a reader never sees a partial output.
     """
     output_path = Path(output_path)
-    # hidden, per process, and with the output's suffix for writers that check it
     tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp{output_path.suffix}")
     try:
         yield tmp_path
@@ -101,14 +100,13 @@ def write_h5ad(adata, output_path: str | Path, compression: str | None = "gzip",
         with replacing(output_path) as tmp_path:
             adata.write_h5ad(str(tmp_path), compression=compression)
         return
-    # as adata.write_h5ad does to the AnnData it writes
     adata.strings_to_categoricals()
     elems: _Elems = {
         "obsm": dict(adata.obsm),
         "varm": dict(adata.varm),
         "obsp": dict(adata.obsp),
         "varp": dict(adata.varp),
-        # anndata >= 0.13 also lists X under the key None
+        # QUIRK(anndata >= 0.13): adata.layers also lists X under key None.
         "layers": {k: v for k, v in adata.layers.items() if k is not None},
     }
     if compression is None:
@@ -121,12 +119,11 @@ def write_h5ad(adata, output_path: str | Path, compression: str | None = "gzip",
         return
     from .io._csr_writer import CSRWriter
 
-    # row blocks of about block_entries entries
     indptr = X.indptr.get() if on_gpu else X.indptr
     rows = np.searchsorted(indptr, np.arange(0, X.nnz, max(1, block_entries)), side="left")
     bounds = np.unique(np.r_[0, rows, X.shape[0]])
     with CSRWriter(output_path, compression=compression) as writer:
-        writer.append(X[:0])  # the number of columns and the value dtype, also of an empty matrix
+        writer.append(X[:0])
         for a, b in zip(bounds[:-1], bounds[1:]):
             writer.append(X[a:b])
         writer.finalize(obs=adata.obs, var=adata.var, uns=adata.uns, raw=adata.raw, **elems)

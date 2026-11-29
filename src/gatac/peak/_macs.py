@@ -66,13 +66,9 @@ logger = logging.getLogger(__name__)
 
 PEAK_COLUMNS = ["chrom", "start", "end", "name", "score", "strand", "signal_value", "p_value", "q_value", "peak"]
 
-# Positions and chromosomes share one int64 key, chromosome in the high bits,
-# so a whole batch of chromosomes sorts and scans as one array.
 _POS_BITS = 32
 _POS_MASK = (1 << _POS_BITS) - 1
 
-# GPU memory a batch takes per fragment, measured at the peak of _segments
-# (the sort of the 4 events per tag of the control track) with headroom.
 _BYTES_PER_FRAGMENT = 450
 
 
@@ -81,7 +77,7 @@ class Params:
     """MACS3 options, named as in ``macs3 callpeak``."""
 
     gsize: int
-    log_qvalue: float  # -log10 of the q-value cutoff
+    log_qvalue: float
     extsize: int = 200
     shift: int = -100
     llocal: int = 10000
@@ -89,12 +85,7 @@ class Params:
     min_length: int = 200
     fe_cutoff: float = 1.0
     call_summits: bool = True
-    macs3_version: str = "3.0"  # "3.0" (SnapATAC2 <= 2.9) or "3.1"
-
-
-# =============================================================================
-# Run-length pileups
-# =============================================================================
+    macs3_version: str = "3.0"
 
 
 def _track(pos, cid, minus, five, three):
@@ -109,7 +100,6 @@ def _track(pos, cid, minus, five, three):
     start = cp.maximum(pos - cp.where(minus, three, five), 0)
     end = cp.maximum(pos + cp.where(minus, five, three), 0)
     base = cid << _POS_BITS
-    # Events as (key << 1) | is_start, sorted together
     ev = cp.concatenate((((base | start) << 1) | 1, (base | end) << 1))
     del start, end, base
     ev.sort()
@@ -120,8 +110,7 @@ def _track(pos, cid, minus, five, three):
     cp.not_equal(ev[1:], ev[:-1], out=last[:-1])
     key, after = ev[last], cov[last]
     del ev, cov, last
-    # MACS3 emits a breakpoint only where the pileup changes: starts and ends
-    # at the same position cancel out.
+    # QUIRK(MACS3): emit breakpoints only where pileup changes; equal-position starts and ends cancel out.
     before = cp.concatenate((cp.zeros(1, cp.int32), after[:-1]))
     changed = after != before
     key, after = key[changed], after[changed]
@@ -138,7 +127,7 @@ def _segments(pos, cid, minus, n_chrom, p: Params, lambda_bg, ctrl_scale):
     end of whichever track ends first, as in MACS3.
     """
     t_key, t_val = _track(pos, cid, minus, -p.shift, p.shift + p.extsize)
-    # MACS3 piles the control up around the unshifted tags (no end_shift)
+    # QUIRK(MACS3): control track piles up around unshifted tags (no end_shift).
     c_key, c_val = _track(pos, cid, minus, p.llocal // 2, p.llocal - p.llocal // 2)
     key = cp.unique(cp.concatenate((t_key, c_key)))
     bounds = cp.arange(1, n_chrom + 1, dtype=cp.int64) << _POS_BITS
@@ -152,11 +141,6 @@ def _segments(pos, cid, minus, n_chrom, p: Params, lambda_bg, ctrl_scale):
     chrom_base = (key >> _POS_BITS) << _POS_BITS
     start = cp.where((prev >> _POS_BITS) == (key >> _POS_BITS), prev, chrom_base)
     return key, start, treat, ctrl
-
-
-# =============================================================================
-# Scores
-# =============================================================================
 
 
 @njit(cache=True)
@@ -205,8 +189,6 @@ def _round5(x: np.ndarray) -> np.ndarray:
     scaled = x * 1e5
     r = np.rint(scaled)
     out = r / 1e5
-    # rint of the rounded product is the exact rounding unless the product
-    # lies within its rounding error of a half-way point.
     near = np.abs(np.abs(scaled - r) - 0.5) < 1e-6
     for i in np.flatnonzero(near):
         out[i] = round(float(x[i]), 5)
@@ -221,11 +203,8 @@ def _libm_log(x):
     return out
 
 
-# The series of _log10_poisson_upper on the GPU, one pair per thread. Logs of
-# integers and of lambdas come from the host's libm, and --fmad=false keeps
-# each multiply and add rounded on its own, as in MACS3's C. Only exp and
-# log1p are the GPU's own: a pair is ``unsure`` when their last bits could
-# change when the loop stops, and the caller redoes it on the host.
+# QUIRK(CUDA / MACS3): --fmad=false and host libm logs match MACS3's C rounding;
+# GPU exp/log1p pairs whose last bits could flip loop termination are marked unsure and redone on host.
 _POISSON_KERNEL = cp.ElementwiseKernel(
     "int64 k, float64 lbd, float64 ln_lbd, raw float64 sums, raw float64 logs, int64 n_logs, float64 ln10",
     "float64 out, bool unsure",
@@ -279,11 +258,9 @@ def pscores(treat: np.ndarray, ctrl: np.ndarray) -> np.ndarray:
         return np.empty(0, np.float32)
     treat = treat.astype(np.int64)
     ctrl = ctrl.astype(np.float32)
-    # The series runs past k by a few times sqrt(lambda) at most
     n_logs = int(max(treat.max(), 2 * float(ctrl.max()))) + 2000
     sums = _log_sums(n_logs)
     raw, unsure = _log10_poisson_upper_gpu(treat, ctrl, sums)
-    # Pairs whose rounding to 5 decimals the GPU's last bits could change
     frac = np.abs(raw * 1e5 - np.rint(raw * 1e5))
     redo = np.flatnonzero(unsure | (np.abs(frac - 0.5) < 1e-4))
     if redo.size:
@@ -315,16 +292,10 @@ def _bh(pscore_desc, lengths):
 
 def qscores(pscore: np.ndarray, lengths: np.ndarray) -> np.ndarray:
     """q-score of each p-score, from the genome-wide length of each p-score."""
-    # -0.0 and 0.0 are one p-score
     values, inverse = np.unique(pscore + np.float32(0.0), return_inverse=True)
     summed = np.bincount(inverse, weights=lengths, minlength=values.size).astype(np.int64)
     q_desc = _bh(values[::-1].copy(), summed[::-1].copy())
     return q_desc[::-1][inverse]
-
-
-# =============================================================================
-# Summits
-# =============================================================================
 
 
 @njit(parallel=True, cache=True)
@@ -364,7 +335,6 @@ def _fill_regions(a_start, a_end, a_treat, g0, g1, offset, signal, index, sign, 
                 index[o + j] = i - g0[r]
         s0 = np.int64(signal[o])
         sl = np.int64(signal[o + L - 1])
-        # padded[q], q in [0, L + 2h): mirrored ends as savitzky_golay_order2_deriv1
         z = np.int64(0)
         s = np.int64(0)
         for i in range(W):
@@ -456,7 +426,7 @@ def _valid_peak(signal, lo, hi, threshold, second, maximum, version31):
             right += 1
         right = min(right, n)
     else:
-        # MACS3 3.0's hard_clip keeps everything left of the maximum
+        # QUIRK(MACS3 3.0): hard_clip keeps everything left of the maximum.
         left = 0
         right = n
         for i in range(maximum, n):
@@ -492,7 +462,7 @@ def _peaky(signal, o, L, maxima, n_max, version31, out):
     j = 0
     thr = signal[o + minima[0]]
     thr = np.float32(thr + _f32_sqrt(thr))
-    # MACS3 3.0 subtracts the square root a second time for the first peak
+    # QUIRK(MACS3 3.0): subtracts sqrt(thr) a second time for the first peak.
     second = zero if version31 else _f32_sqrt(thr)
     if _valid_peak(signal, o, o + minima[0], thr, second, maxima[0], version31):
         out[j] = maxima[0]
@@ -555,7 +525,7 @@ def _mark_summits(a_start, a_end, a_treat, g0, g1, offset, signal, index, sign, 
         L = pe + 10 - start
         o = offset[r]
         lo = ps - start
-        # 3.1 keeps maxima in [lo, lo + length), 3.0 in [lo, lo + length]
+        # QUIRK(MACS3 3.0 / 3.1): 3.1 keeps maxima in [lo, lo + length), 3.0 in [lo, lo + length].
         hi = lo + (pe - ps) + (0 if version31 else 1)
         maxima = np.empty(L, np.int64)
         n_max = 0
@@ -575,7 +545,7 @@ def _mark_summits(a_start, a_end, a_treat, g0, g1, offset, signal, index, sign, 
                         mark[o + j] = run + 1
                         found += 1
                 else:
-                    # 3.0 reports the summit start_boundary bases to the left
+                    # QUIRK(MACS3 3.0): reports the summit start_boundary bases to the left.
                     mark[o + j - lo] = run + 1
                     found += 1
         if found == 0:
@@ -624,7 +594,6 @@ def _summits(a_start, a_end, a_treat, g0, g1, p: Params):
     starts = np.maximum(ps - 10, 0)
     lengths = pe + 10 - starts
     runs, positions = [], []
-    # Regions in chunks of ~32M bases, to bound the host buffers
     cum = np.cumsum(lengths)
     cuts = np.searchsorted(cum, np.arange(2**25, cum[-1], 2**25), side="right")
     edges = np.unique(np.concatenate(([0], cuts, [g0.size])))
@@ -645,11 +614,6 @@ def _summits(a_start, a_end, a_treat, g0, g1, p: Params):
         runs.append(g0[sl][region] + mark[hits] - 1)
         positions.append(starts[sl][region] + hits - offset[region])
     return np.concatenate(runs), np.concatenate(positions)
-
-
-# =============================================================================
-# Driver
-# =============================================================================
 
 
 def _batches(names, sizes, budget_bytes):
@@ -719,8 +683,7 @@ def callpeak(fragments: dict, p: Params, budget_bytes: int | None = None) -> pd.
         (``chrom, start, end, name, score, strand, signal_value, p_value,
         q_value, peak``), ``peak`` being the summit offset from ``start``.
     """
-    # cupy's pool: with RMM's default (non-pooled) resource, each of the
-    # many temporaries here would be a cudaMalloc
+    # QUIRK(RMM / CuPy): use CuPy's pool because RMM's default non-pooled resource turns temporaries into cudaMallocs.
     pool = cp.get_default_memory_pool()
     try:
         with cp.cuda.using_allocator(pool.malloc):
@@ -751,10 +714,6 @@ def _callpeak(fragments: dict, p: Params, budget_bytes: int | None) -> pd.DataFr
         budget_bytes = int(0.6 * free)
     batches = _batches(names, sizes, budget_bytes)
 
-    # Pass 1: the genome-wide length of each distinct (pileup, lambda) pair.
-    # A single batch keeps its runs on the GPU for pass 2; with several, each
-    # batch's runs are built again in pass 2 rather than held on the host
-    # (about 100 bytes per fragment).
     kept, tables = None, []
     for names_b in batches:
         end, start, key = _runs(fragments, names_b, p, lambda_bg, ctrl_scale)
@@ -777,7 +736,6 @@ def _callpeak(fragments: dict, p: Params, budget_bytes: int | None) -> pd.DataFr
     cutoff = cp.float32(p.log_qvalue)
     key_q_gpu = cp.asarray(key_q)
 
-    # Pass 2: runs above the cutoff, joined into peaks, and their summits
     out = []
     for names_b, (ukey, _) in zip(batches, tables):
         if kept is not None:
@@ -802,7 +760,6 @@ def _callpeak(fragments: dict, p: Params, budget_bytes: int | None) -> pd.DataFr
         keep = (a_end[g1 - 1] - a_start[g0]) >= p.min_length
         if not bool(keep.any()):
             continue
-        # Only the runs of the peaks kept go to the host
         region = cp.zeros(a_end.size, cp.int32)
         region[brk] = 1
         in_kept = keep[cp.cumsum(region)]
