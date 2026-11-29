@@ -312,7 +312,7 @@ def sample_bg_peaks(
     n_iterations: int = 50,
     bg_columns: Sequence[str] = ("gc_content", "reads_per_peak"),
     genome_fasta: str | Path | None = None,
-    n_neighbors: int = 50,
+    n_neighbors: int = 50,  # noqa: ARG001
     bs: int = 50,
     w: float = 0.1,
     random_state: int | None = None,
@@ -345,7 +345,8 @@ def sample_bg_peaks(
         Path to genome FASTA file. Required when `bg_columns` contains
         "gc_content" and it has not been precomputed.
     n_neighbors : int, default 50
-        Number of neighbors for k-NN method (only used if method="knn")
+        Ignored; kept for backwards compatibility. The k-NN method takes
+        `n_iterations` neighbors, one per background peak.
     bs : int, default 50
         Bin size for chromVAR method (only used if method="chromvar")
     w : float, default 0.1

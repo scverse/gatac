@@ -108,7 +108,7 @@ def _find_most_accessible_features_gpu(
     return selected
 
 
-def _compute_feature_counts_gpu(X, chunk_size: int = 2000) -> cp.ndarray:
+def _compute_feature_counts_gpu(X) -> cp.ndarray:
     """
     Compute per-feature (column) counts from a sparse matrix.
 
@@ -120,8 +120,6 @@ def _compute_feature_counts_gpu(X, chunk_size: int = 2000) -> cp.ndarray:
     ----------
     X : sparse matrix
         Cell x feature count matrix (GPU or CPU sparse)
-    chunk_size : int
-        Unused; kept for API compatibility.
 
     Returns
     -------

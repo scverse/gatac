@@ -154,10 +154,10 @@ def load_gene_annotation(
 
 
 @functools.lru_cache(maxsize=4)
-def _cached_gene_annotation(resolved: str, mtime_ns: int, gtf_path: str, **kwargs) -> pd.DataFrame:
+def _cached_gene_annotation(_resolved: str, _mtime_ns: int, gtf_path: str, **kwargs) -> pd.DataFrame:
     """Return :func:`load_gene_annotation` of ``gtf_path``, parsed once per file version and options.
 
-    A file version is the ``resolved`` path and the ``mtime_ns`` of the file.
+    A file version is the ``_resolved`` path and the ``_mtime_ns`` of the file.
 
     Callers must not modify the returned table.
     """
@@ -171,7 +171,6 @@ def create_gene_matrix_gpu(
     min_fragments_per_cell: int = 100,
     cell_metadata: cudf.DataFrame | None = None,
     filter_query: str | None = None,
-    cell_batch_size: int = 500,
 ) -> tuple[sp.csr_matrix, cudf.DataFrame, cudf.DataFrame]:
     """
     Generate a gene activity matrix from ATAC fragment data using GPU acceleration.
@@ -180,7 +179,7 @@ def create_gene_matrix_gpu(
     at start and end positions. If both insertions fall within the same gene,
     count +1 for that gene. If they fall in different genes, each gene gets +1.
 
-    Memory-efficient implementation that processes cells in batches to avoid OOM.
+    Processes one chromosome at a time to bound GPU memory.
 
     Parameters
     ----------
@@ -196,9 +195,6 @@ def create_gene_matrix_gpu(
         Optional cell metadata for filtering.
     filter_query : str, optional
         Additional query string for filtering cells.
-    cell_batch_size : int
-        Unused; kept for backwards compatibility (all cells are processed
-        together, one chromosome at a time).
 
     Returns
     -------
@@ -560,7 +556,7 @@ def make_gene_matrix(
     metrics: str | Path | pd.DataFrame | cudf.DataFrame | None = None,
     filter_query: str | None = None,
     low_memory: bool = False,
-    cell_batch_size: int = 500,
+    cell_batch_size: int = 500,  # noqa: ARG001
     gene_name_key: str = "gene_name",
     gene_id_key: str = "gene_id",
     transcript_name_key: str = "transcript_name",
@@ -725,7 +721,6 @@ def make_gene_matrix(
             min_fragments_per_cell=min_fragments_per_cell,
             cell_metadata=cell_metadata_input,
             filter_query=filter_query,
-            cell_batch_size=cell_batch_size,
         )
         return matrix, cell_metadata, gene_metadata
 

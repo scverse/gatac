@@ -82,7 +82,6 @@ def load_gene_score_annotation(
     gene_scale_factor: float = 5.0,
     use_tss: bool = False,
     gene_name_key: str = "gene_name",
-    gene_id_key: str = "gene_id",
 ) -> pd.DataFrame:
     """Build ArchR-style per-gene regulatory regions and weights.
 
@@ -119,7 +118,7 @@ def load_gene_score_annotation(
         names = df["name"].astype(str).to_numpy()
         chrom = df["chrom"].astype(str).to_numpy()
     else:
-        anno = _load_gtf_genes(gene_anno, gene_name_key, gene_id_key)
+        anno = _load_gtf_genes(gene_anno, gene_name_key)
         chrom = anno["chrom"].to_numpy()
         lo = anno["start"].to_numpy().astype(np.int64)
         hi = anno["end"].to_numpy().astype(np.int64)
@@ -167,7 +166,7 @@ def load_gene_score_annotation(
     return out
 
 
-def _load_gtf_genes(gtf_path, gene_name_key, gene_id_key) -> pd.DataFrame:
+def _load_gtf_genes(gtf_path, gene_name_key) -> pd.DataFrame:
     """Minimal GTF/GFF gene loader: one (start,end,strand) per gene symbol, from its first gene row."""
     df = read_gtf(gtf_path, "gene", {"name": gene_name_key})
     df = df[df["name"].notna()].drop_duplicates(subset="name", keep="first")
@@ -528,7 +527,7 @@ def make_gene_score_matrix(
     low_memory: bool = False,
     cell_batch_size: int | None = None,
     gene_name_key: str = "gene_name",
-    gene_id_key: str = "gene_id",
+    gene_id_key: str = "gene_id",  # noqa: ARG001
     compression: str | None = "gzip",
 ) -> AnnData:
     """GPU-accelerated ArchR-style gene activity *score* matrix.
@@ -570,6 +569,10 @@ def make_gene_score_matrix(
         file of it.
     filter_query
         Query on ``metrics`` selecting the cells (e.g. ``"tsse_score > 5"``).
+    gene_name_key
+        GTF attribute naming the genes, which are keyed by name.
+    gene_id_key
+        Ignored; kept for backwards compatibility.
     compression
         Compression of the matrix written to ``output_path``: ``"gzip"``
         (default), HDF5's shuffle + deflate filters, compressed on the GPU;
@@ -588,7 +591,6 @@ def make_gene_score_matrix(
         gene_scale_factor=gene_scale_factor,
         use_tss=use_tss,
         gene_name_key=gene_name_key,
-        gene_id_key=gene_id_key,
     )
 
     cell_metadata_input = read_metrics(metrics, gpu=True)

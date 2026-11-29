@@ -77,7 +77,7 @@ def _read_meme(path: str | Path) -> list[_Motif]:
     motifs: list[_Motif] = []
     rows: list[list[float]] | None = None
     cur: _Motif | None = None
-    for line in open(path).read().split("\n") + [""]:
+    for line in Path(path).read_text().split("\n") + [""]:
         if line.startswith("MOTIF"):
             if rows is not None:
                 assert cur is not None
@@ -448,7 +448,7 @@ def _resolve_overlaps(gstart, chrom, start, end, score, keep):
 
 
 @numba.njit(cache=True)
-def _count_overlaps(gstart, chrom, start, end, name, n_mot, ov, tot):
+def _count_overlaps(gstart, chrom, start, end, name, ov, tot):
     """Run RegionList.count_overlaps per chunk of loc-sorted sites (all TFs).
 
     Same-name overlapping neighbours are merged (end = current end), then the bp overlap with each

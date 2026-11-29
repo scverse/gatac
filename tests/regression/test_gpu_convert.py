@@ -270,5 +270,5 @@ def test_default_workers(monkeypatch, cpus, expected):
     assert (_workers.default_workers(), _workers.default_workers(cap=None)) == expected
     assert _workers.resolve_workers("auto", 3) == 3 and _workers.resolve_workers(None, 3) == 3
     assert _workers.resolve_workers(2, 3) == 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="at least 1"):
         _workers.resolve_workers(0, 3)

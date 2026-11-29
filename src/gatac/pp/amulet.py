@@ -379,7 +379,7 @@ def detect_doublets(
     q_rep_threshold: float = 0.01,
     repeat_filter: str | Path | None = None,
     min_overlap_bp: int = 1,
-    n_threads: int = 1,
+    n_threads: int = 1,  # noqa: ARG001
 ) -> pd.DataFrame:
     """
     AMULET doublet/multiplet detection from a GATAC parquet fragment file.

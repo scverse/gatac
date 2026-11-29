@@ -163,7 +163,7 @@ def test_bindetect_site_table_and_log2fc(bindetect_res):
     assert np.array_equal(
         res.site_log2fc("b", "a").to_numpy(), np.round(np.log2((s2 + res.pseudo) / (s1 + res.pseudo)), 5)
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="groups not in this result"):
         res.site_log2fc("a", "c")
 
 
@@ -173,7 +173,7 @@ def test_bindetect_results_do_not_depend_on_return_sites(inputs, bindetect_res):
     lean = ga.tobias.bindetect(inputs["tracks"], sites=sites, return_sites=False, verbose=False)
     assert lean.sites is None
     pd.testing.assert_frame_equal(bindetect_res.results, lean.results, check_exact=True)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="no site table"):
         lean.site_log2fc("a", "b")
 
 

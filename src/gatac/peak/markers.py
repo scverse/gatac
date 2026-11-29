@@ -296,7 +296,7 @@ def markers(
     """
     logger.info(f"Running marker peak detection for groups in '{groupby}'")
 
-    np.random.seed(seed)
+    rng = np.random.RandomState(seed)
 
     backed = adata.isbacked
     if backed and use_raw and adata.raw is not None:
@@ -363,12 +363,12 @@ def markers(
         n_sample = min(n_fg_sample, n_bg_sample)
 
         if n_fg_total > n_sample:
-            fg_indices = np.random.choice(fg_indices_all, n_sample, replace=False)
+            fg_indices = rng.choice(fg_indices_all, n_sample, replace=False)
         else:
             fg_indices = fg_indices_all
 
         if n_bg_total > n_sample:
-            bg_indices = np.random.choice(bg_indices_all, n_sample, replace=False)
+            bg_indices = rng.choice(bg_indices_all, n_sample, replace=False)
         else:
             bg_indices = bg_indices_all
 

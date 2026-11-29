@@ -62,7 +62,7 @@ def test_count_kernel_matches_reference():
     gstart = np.concatenate([[0], np.flatnonzero(np.diff(chunk) != 0) + 1, [len(chunk)]])
     ov_ref = np.zeros((n_mot, n_mot), np.int64)
     tot_ref = np.zeros(n_mot, np.int64)
-    _count_overlaps(gstart, chrom, start, end, motif, n_mot, ov_ref, tot_ref)
+    _count_overlaps(gstart, chrom, start, end, motif, ov_ref, tot_ref)
 
     join = np.zeros(len(start), bool)
     join[1:] = (
