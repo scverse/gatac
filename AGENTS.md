@@ -17,3 +17,11 @@ This codebase follows a strict **no-comments** policy in `src/gatac/` (enforced 
 ### Review & Audit Guidance
 
 - When auditing or reviewing code, derive behavior from the implementation and tests first; challenge any newly added `# QUIRK(...)` comment and delete it if the constraint can be fixed in code, typed, asserted, or tested instead.
+
+## Repository Conventions
+
+- **Checks & GPU tests:** Run `uv run prek run --all-files` locally (`hatch` must be on `PATH` for the mypy hook). GPU tests require CUDA; without a local GPU, run them on Modal via `uvx --with pyyaml modal run ci/modal_gpu.py --pytest-args "<path> -x"` (see `docs/contributing.md`). Never claim GPU tests passed without running them.
+- **Lazy imports:** Keep `import gatac` RAPIDS-free. Every GPU subpackage `__init__` must call `gatac._rapids.require()` first, and heavy optional dependencies (`cugraph`, `cuml`, `gseapy`, `annoy`, `pyBigWig`, `scanpy`) stay function-local.
+- **Upstream parity:** Odd-looking behavior matching ArchR, SnapATAC2, MACS3 3.0, or TOBIAS is intentional — do not "fix" it without confirming against upstream behavior.
+- **Submodules:** `reproducibility/` and `tutorials/` are separate git submodules; never edit them in place.
+- **Release notes & template files:** User-visible changes add a one-line bullet to the `the-future` file in `docs/release-notes/` (format in `docs/contributing.md`). Files outside `[tool.cruft].skip` belong to `cookiecutter-scverse` and are overwritten on `cruft update`.
