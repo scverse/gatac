@@ -272,8 +272,6 @@ def _compute_fdr(
                (fraction of nes_observed >= NES among same-sign observed)
     """
     nes_observed = np.asarray(nes_observed, dtype=np.float64)
-    # QUIRK(numpy.searchsorted): a float64 probe against a float32 array upcasts the whole array
-    # on every call; upcast once to stay exact without O(n_sets * n_sets * n_perm) copies.
     nvals = np.sort(np.asarray(nesnull_concat, dtype=np.float64))
     nnes = np.sort(nes_observed)
 

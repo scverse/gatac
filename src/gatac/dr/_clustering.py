@@ -240,7 +240,6 @@ def _communities(graph: cusp.csr_matrix, resolution: float, flavor: str, random_
     import cudf
 
     coo = graph.tocoo()
-    # QUIRK(cuGraph): pass upper triangle only; cuGraph symmetrises an undirected graph itself.
     upper = coo.row < coo.col
     df = cudf.DataFrame(
         {

@@ -871,7 +871,6 @@ def _make_tile_matrix_one(
                 count_strategy == "binarize",
             )
         except (MemoryError, RuntimeError):
-            # QUIRK(CuPy / RMM): OutOfMemoryError and RMM bad_alloc both subclass MemoryError.
             logger.warning("GPU OOM during sparse matrix assembly. Falling back to CPU assembly (this may be slow).")
             key = np.concatenate([k.get() for k in keys])
             count = np.concatenate([c.get() for c in counts])

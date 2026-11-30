@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from cupyx.scipy.special import betainc
+from scipy.stats import false_discovery_control
 
 logger = logging.getLogger(__name__)
 
@@ -75,37 +76,6 @@ def _binomial_sf_gpu(k: cp.ndarray, n: cp.ndarray, p: cp.ndarray) -> cp.ndarray:
     result[(p >= 1) & (k >= n)] = 0.0
 
     return result
-
-
-def _p_adjust_bh_gpu(p: cp.ndarray) -> cp.ndarray:
-    """
-    GPU-accelerated Benjamini-Hochberg FDR correction.
-
-    Following R's p.adjust(method="BH"):
-    1. Sort p-values in descending order
-    2. Multiply by n/rank (rank from n down to 1)
-    3. Apply forward cumulative minimum to ensure monotonicity
-    4. Reorder back to original order
-    """
-    n = len(p)
-    if n == 0:
-        return p
-
-    by_descend = cp.argsort(p)[::-1]
-    by_orig = cp.argsort(by_descend)
-
-    steps = float(n) / cp.arange(n, 0, -1, dtype=cp.float64)
-    p_sorted = p[by_descend]
-    q_raw = steps * p_sorted
-
-    # QUIRK(CuPy): lacks minimum.accumulate, so run cumulative minimum on CPU.
-    q_cpu = q_raw.get()
-    q_cummin = np.minimum.accumulate(q_cpu)
-    q = cp.asarray(q_cummin)
-
-    q = cp.minimum(q, 1.0)
-
-    return q[by_orig]
 
 
 def _binarize_matrix_gpu(X) -> cusp.csr_matrix:
@@ -399,7 +369,8 @@ def markers(
 
         p_values, log2_fc, mean_fg, mean_bg, mean_diff = _binomial_test_gpu(fg_counts, bg_counts, n_fg, n_bg)
 
-        fdr = _p_adjust_bh_gpu(p_values)
+        p_cpu = p_values.get().astype(np.float64)
+        fdr = false_discovery_control(p_cpu, method="bh")
 
         df = pd.DataFrame(
             {
@@ -408,8 +379,8 @@ def markers(
                 "mean_fg": mean_fg.get().astype(np.float64),
                 "mean_bg": mean_bg.get().astype(np.float64),
                 "mean_diff": mean_diff.get().astype(np.float64),
-                "p_value": p_values.get().astype(np.float64),
-                "fdr": fdr.get().astype(np.float64),
+                "p_value": p_cpu,
+                "fdr": fdr,
             }
         )
 

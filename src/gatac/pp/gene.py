@@ -10,6 +10,7 @@ import functools
 import gc
 import logging
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -164,6 +165,29 @@ def _cached_gene_annotation(_resolved: str, _mtime_ns: int, gtf_path: str, **kwa
     return load_gene_annotation(gtf_path, **kwargs)
 
 
+def _isin_categorical(
+    series: cudf.Series,
+    values: Iterable[str],
+    cat_pos: dict[str, int] | None = None,
+) -> cudf.Series:
+    if cat_pos is None:
+        cats = series.dtype.categories.to_arrow().to_pylist()
+        cat_pos = {v: i for i, v in enumerate(cats)}
+    if not cat_pos:
+        return cudf.Series(cp.zeros(len(series), dtype=cp.bool_), index=series.index)
+    keep = np.zeros(len(cat_pos), dtype=np.bool_)
+    for v in values:
+        if (idx := cat_pos.get(v)) is not None:
+            keep[idx] = True
+    keep_d = cp.asarray(keep)
+    if not series.has_nulls:
+        mask = keep_d[series.cat.codes.values]
+    else:
+        valid = ~series.isna().values
+        mask = valid & keep_d[series.cat.codes.fillna(0).values]
+    return cudf.Series(mask, index=series.index)
+
+
 def create_gene_matrix_gpu(
     fragments_df: cudf.DataFrame,
     gene_regions: pd.DataFrame,
@@ -219,10 +243,12 @@ def create_gene_matrix_gpu(
     if len(valid_chroms) == 0:
         raise ValueError("No valid chromosomes in gene annotation after exclusion")
 
-    # QUIRK(cuDF): filtering a categorical column raises ValueError if any queried value is absent.
-    cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
-    fetch_chroms = [c for c in valid_chroms if c in cats]
-    fragments_for_counting = fragments_df[fragments_df["chrom"].isin(fetch_chroms)]
+    chrom_cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
+    chrom_code = {c: i for i, c in enumerate(chrom_cats)}
+    barcode_cats = fragments_df["barcode"].dtype.categories.to_arrow().to_pylist()
+    barcode_cat_pos = {b: i for i, b in enumerate(barcode_cats)}
+
+    fragments_for_counting = fragments_df[_isin_categorical(fragments_df["chrom"], valid_chroms, chrom_code)]
 
     if cell_metadata is None:
         logger.debug("Filtering cells by unique fragment count")
@@ -240,27 +266,32 @@ def create_gene_matrix_gpu(
         if "n_unique" in cell_metadata.columns:
             cell_metadata = cell_metadata[cell_metadata["n_unique"] >= min_fragments_per_cell]
         else:
-            subset_frags = fragments_for_counting[fragments_for_counting["barcode"].isin(cell_metadata["barcode"])]
+            subset_frags = fragments_for_counting[
+                _isin_categorical(
+                    fragments_for_counting["barcode"],
+                    cell_metadata["barcode"].to_arrow().to_pylist(),
+                    barcode_cat_pos,
+                )
+            ]
             barcode_counts = subset_frags.groupby("barcode", observed=True).agg({"count": ["sum", "size"]})
             barcode_counts.columns = ["n_total", "n_unique"]
             barcode_counts = barcode_counts.reset_index()
+            barcode_counts["barcode"] = barcode_counts["barcode"].astype(str)
 
-            # QUIRK(cuDF): isin of a string column against a categorical column matches nothing.
             valid_bc = barcode_counts[barcode_counts["n_unique"] >= min_fragments_per_cell]["barcode"]
-            cell_metadata = cell_metadata[cell_metadata["barcode"].isin(valid_bc.astype(str))]
+            cell_metadata = cell_metadata[cell_metadata["barcode"].isin(valid_bc)]
             cell_metadata = cell_metadata.merge(barcode_counts[["barcode", "n_unique"]], on="barcode", how="left")
 
         valid_barcodes = cell_metadata["barcode"]
 
-    # QUIRK(cuDF): filtering a categorical column raises ValueError if any queried value is absent.
-    barcode_cats = fragments_df["barcode"].dtype.categories.to_arrow().to_pylist()
-    barcode_cat_pos = {b: i for i, b in enumerate(barcode_cats)}
-    fetch_bc = [b for b in valid_barcodes.to_arrow().to_pylist() if b in barcode_cat_pos]
-    fragments_df = fragments_df[fragments_df["barcode"].isin(fetch_bc)]
-
-    chrom_cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
-    fetch_chroms = [c for c in valid_chroms if c in chrom_cats]
-    fragments_df = fragments_df[fragments_df["chrom"].isin(fetch_chroms)]
+    fragments_df = fragments_for_counting[
+        _isin_categorical(
+            fragments_for_counting["barcode"],
+            valid_barcodes.to_arrow().to_pylist(),
+            barcode_cat_pos,
+        )
+    ]
+    del fragments_for_counting
 
     barcode_codes = fragments_df["barcode"].cat.codes.values
     barcode_list = sorted(barcode_cats[c] for c in cp.unique(barcode_codes).get().tolist())
@@ -281,7 +312,6 @@ def create_gene_matrix_gpu(
     del by_chrom, fragments_df
     chrom_bounds = cp.searchsorted(chrom_codes, cp.arange(len(chrom_cats) + 1, dtype=cp.int32)).get()
     del chrom_codes
-    chrom_code = {c: i for i, c in enumerate(chrom_cats)}
 
     gene_df = gene_df[gene_df["chrom"].isin(valid_chroms)]
     gene_df = gene_df.reset_index(drop=True)
@@ -369,7 +399,6 @@ def create_gene_matrix_gpu(
     else:
         matrix = sp.csr_matrix((n_cells, n_final_features), dtype=np.uint8)
 
-    # QUIRK(cuDF): groupby.first picks an arbitrary transcript; pick min annotation order explicitly.
     first = gene_df.groupby("feature").agg({"order": "min"}).reset_index()
     gene_metadata = gene_df[["order", "feature", "chrom", "name", "id", "strand", "gene_name"]].merge(
         first, on=["feature", "order"]

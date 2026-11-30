@@ -105,7 +105,6 @@ def read_gtf(
 
     extract = "".join(f", nullif(regexp_extract(attribute, ?, 1), '') AS \"{col}\"" for col in attributes)
     columns = ", ".join(f"'{c}': '{t}'" for c, t in _GTF_COLUMNS.items())
-    # QUIRK(DuckDB): CSV dialect sniffer fails on "##" GTF headers and mid-field quotes.
     query = f"""
         SELECT chrom, start, "end", strand{extract}
         FROM read_csv(?, delim='\t', header=false, comment='#', quote='', escape='',

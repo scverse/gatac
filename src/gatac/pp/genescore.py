@@ -28,8 +28,10 @@ interval overlaps and a cuSPARSE SpMM, which is why it GPU-accelerates well.
 
 from __future__ import annotations
 
+import ast
 import gc
 import logging
+import operator
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -50,29 +52,64 @@ logger = logging.getLogger(__name__)
 _INT32_MAX = 2147483647
 
 
+_GENE_MODEL_FUNCS: dict[str, Callable] = {
+    "exp": cp.exp,
+    "abs": cp.abs,
+    "sqrt": cp.sqrt,
+    "log": cp.log,
+    "log2": cp.log2,
+    "log10": cp.log10,
+}
+_GENE_MODEL_UNARY: dict[type[ast.unaryop], Callable] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_GENE_MODEL_BINARY: dict[type[ast.operator], Callable] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+
+
+def _eval_expr(node: ast.AST, x: cp.ndarray):
+    if isinstance(node, ast.Expression):
+        return _eval_expr(node.body, x)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.Name) and node.id == "x":
+        return x
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _GENE_MODEL_UNARY:
+        return _GENE_MODEL_UNARY[type(node.op)](_eval_expr(node.operand, x))
+    if isinstance(node, ast.BinOp) and type(node.op) in _GENE_MODEL_BINARY:
+        return _GENE_MODEL_BINARY[type(node.op)](_eval_expr(node.left, x), _eval_expr(node.right, x))
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        fn_name: str | None = None
+        if isinstance(node.func, ast.Name):
+            fn_name = node.func.id
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in ("cp", "np")
+        ):
+            fn_name = node.func.attr
+        if fn_name in _GENE_MODEL_FUNCS:
+            return _GENE_MODEL_FUNCS[fn_name](_eval_expr(node.args[0], x))
+    raise ValueError(f"Unsupported expression in geneModel: {ast.unparse(node)!r}")
+
+
 def _eval_gene_model(model: str | Callable, x: cp.ndarray) -> cp.ndarray:
     """Evaluate the ArchR ``geneModel`` on a CuPy array of signed distances.
 
     ``model`` is either a callable ``f(x) -> weight`` or an R/Python-style
-    expression string in ``x`` (e.g. ``"exp(-abs(x)/5000) + exp(-1)"``).
-    Expression strings are evaluated with ``eval`` (leaving Python builtins
-    intact for CuPy kernel JIT) and must come from a trusted caller, as in ArchR.
+    arithmetic expression string in ``x`` (e.g. ``"exp(-abs(x)/5000) + exp(-1)"``)
+    supporting ``+``, ``-``, ``*``, ``/``, ``**`` and ``exp``, ``abs``, ``sqrt``,
+    ``log``, ``log2``, ``log10``.
     """
     if callable(model):
         return cp.asarray(model(x), dtype=cp.float64)
-    # QUIRK(CuPy JIT): keep builtins in eval env because first-time kernel JIT requires __import__.
-    env = {
-        "x": x,
-        "exp": cp.exp,
-        "abs": cp.abs,
-        "sqrt": cp.sqrt,
-        "log": cp.log,
-        "log2": cp.log2,
-        "log10": cp.log10,
-        "cp": cp,
-        "np": cp,
-    }
-    return cp.asarray(eval(model, env), dtype=cp.float64)
+    return cp.asarray(_eval_expr(ast.parse(model.strip(), mode="eval"), x), dtype=cp.float64)
 
 
 def load_gene_score_annotation(
@@ -434,7 +471,6 @@ def _gene_score_chrom(
     if total_pairs == 0:
         return None, None, cp.zeros(n_cells, dtype=cp.float64)
 
-    # QUIRK(CuPy): cp.repeat rejects array repeats.
     offsets = cp.cumsum(counts)
     flat = cp.arange(total_pairs)
     gene_rep = cp.searchsorted(offsets, flat, side="right").astype(cp.int64)
@@ -551,8 +587,10 @@ def make_gene_score_matrix(
         when it is None, and otherwise written as it is built, one file at
         a time, and returned opened from the file in backed mode.
     gene_model
-        ArchR ``geneModel``: an expression string in ``x`` (signed distance to
-        TSS), or a Python callable ``f(x)->weight``.
+        ArchR ``geneModel``: an arithmetic expression string in ``x`` (signed
+        distance to TSS) using ``+``, ``-``, ``*``, ``/``, ``**`` and unary
+        ``exp``, ``abs``, ``sqrt``, ``log``, ``log2``, ``log10``, or a Python
+        callable ``f(x) -> weight`` for arbitrary expressions.
     tile_size, ceiling, scale_to, gene_scale_factor
         ArchR tiling / capping / normalisation / gene-width-weight parameters.
     extend_upstream, extend_downstream

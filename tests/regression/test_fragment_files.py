@@ -795,17 +795,40 @@ def test_gene_matrix_var_spans_transcripts(data, tmp_path):
 
 @pytest.mark.parametrize("fn", ["gene", "genescore"])
 def test_gene_matrices_barcode_only_metrics(data, fn):
-    # A metrics table with only barcodes selects those cells; the fragment
-    # counts are computed from the file
+    # A metrics table with only barcodes selects those cells (ignoring absent
+    # ones); the fragment counts are computed from the file
     import cudf
 
     make = ga.pp.make_gene_matrix if fn == "gene" else ga.pp.make_gene_score_matrix
     cells = _cells(data, 40)
-    sel = make(data["path"], data["gtf"], metrics=cudf.DataFrame({"barcode": cells}), min_fragments_per_cell=50)
+    metrics = cudf.DataFrame({"barcode": cells + ["ABSENT_CELL_1", "ABSENT_CELL_2"]})
+    sel = make(data["path"], data["gtf"], metrics=metrics, min_fragments_per_cell=50)
     full = make(data["path"], data["gtf"], min_fragments_per_cell=50)
     assert set(sel.obs_names) == set(cells)
     ref = full[sel.obs_names, sel.var_names]
     assert (sp.csr_matrix(sel.X) != sp.csr_matrix(ref.X)).nnz == 0
+
+
+def test_gene_score_model_expression_evaluator():
+    import cupy as cp
+
+    from gatac.pp.genescore import _eval_gene_model
+
+    x = cp.asarray([-5000.0, 0.0, 2500.0], dtype=cp.float64)
+    got = _eval_gene_model("  exp(-abs(x)/5000) + exp(-1)  ", x).get()
+    expected = np.exp(-np.abs(x.get()) / 5000.0) + np.exp(-1.0)
+    np.testing.assert_allclose(got, expected)
+
+    got_prefixed = _eval_gene_model("np.exp(-cp.abs(x)/1000) * 2.0 + log2(abs(x) + 1) ** 2", x).get()
+    expected_prefixed = np.exp(-np.abs(x.get()) / 1000.0) * 2.0 + np.log2(np.abs(x.get()) + 1.0) ** 2
+    np.testing.assert_allclose(got_prefixed, expected_prefixed)
+
+    got_fn = _eval_gene_model(lambda v: cp.sqrt(cp.abs(v)), x).get()
+    np.testing.assert_allclose(got_fn, np.sqrt(np.abs(x.get())))
+
+    for bad in ("__import__('os')", "x.sum()", "True", "abs(x, x) + x", "exp()", "exp(x, out=x)", "log(x, 10)"):
+        with pytest.raises(ValueError, match="Unsupported expression in geneModel"):
+            _eval_gene_model(bad, x)
 
 
 @pytest.mark.parametrize("fn", ["gene", "genescore"])

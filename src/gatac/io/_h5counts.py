@@ -197,6 +197,10 @@ class _Reader:
         self.close()
 
     def _pread(self, buf, nbytes: int, offset: int) -> None:
+        import cupy as cp
+
+        # QUIRK(kvikio): pread writes outside the CUDA stream; sync so no queued kernel still uses buf.
+        cp.cuda.get_current_stream().synchronize()
         got = self.fh.pread(buf, nbytes, offset).get()
         if got != nbytes:
             raise OSError(f"{self.path}: read {got:,} of {nbytes:,} bytes at offset {offset:,}; is the file truncated?")
@@ -221,21 +225,16 @@ class _Reader:
         import cupy as cp
 
         isz = lay.dtype.itemsize
-        stream = cp.cuda.get_current_stream()
         if dst.dtype == lay.dtype and dst.flags.c_contiguous:
-            # QUIRK(kvikio): pread writes outside the CUDA stream; sync so no queued kernel still uses dst.
-            stream.synchronize()
             self._pread(dst, (e1 - e0) * isz, lay.offset + e0 * isz)
             return
         step = max(1, self.block_bytes // isz)
         stage = cp.empty(min(step, e1 - e0), lay.dtype)
         for a in range(e0, e1, step):
             b = min(a + step, e1)
-            # QUIRK(kvikio): sync before off-stream pread reuses stage after the previous cast.
-            stream.synchronize()
             self._pread(stage, (b - a) * isz, lay.offset + a * isz)
             dst[a - e0 : b - e0] = stage[: b - a]
-        stream.synchronize()
+        cp.cuda.get_current_stream().synchronize()
 
     def _blocks(self, lay: _Layout, c0: int, c1: int) -> Iterator[tuple[int, int]]:
         """Yield the runs of chunks that are read with one pread each.
@@ -266,8 +265,6 @@ class _Reader:
             offs = chunk_offsets[ca:cz]
             lo = int(offs.min())
             span = int((offs + chunk_sizes[ca:cz]).max()) - lo
-            # QUIRK(kvikio): sync before allocating from the pool so off-stream pread does not race prior kernels.
-            stream.synchronize()
             comp = cp.empty(span, cp.uint8)
             self._pread(comp, span, lo)
             rel = offs - lo
@@ -290,7 +287,7 @@ class _Reader:
         import cupy as cp
 
         from . import _zlib_gpu
-        from .gpu_convert import _copy_spans, _DeviceSpan, _kernel, _nvcomp, _nvcomp_major
+        from .gpu_convert import _inflate_raw_deflate, _nvcomp
 
         k = len(rel)
 
@@ -304,50 +301,31 @@ class _Reader:
         trailer = comp[cp.asarray((rel + sizes - 4)[:, None] + np.arange(4))].get().astype(np.uint32)
         expected = (trailer[:, 0] << 24) | (trailer[:, 1] << 16) | (trailer[:, 2] << 8) | trailer[:, 3]
 
-        # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
-        pay = sizes - _ZLIB_FRAMING
-        aligned_off = np.zeros(k, np.int64)
-        aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
-        aligned = cp.empty(int(aligned_off[-1] + pay[-1] + 8), cp.uint8)
-        _copy_spans(comp, aligned, rel + 2, aligned_off, pay)
-        dec = cp.empty(k * cb, cp.uint8)
-        stream = cp.cuda.get_current_stream()
         if self._codec is None:
             self._nvcomp = _nvcomp()
             self._codec = self._nvcomp.Codec(
-                algorithm="Deflate", bitstream_kind=self._nvcomp.BitstreamKind.RAW, cuda_stream=stream.ptr
+                algorithm="Deflate",
+                bitstream_kind=self._nvcomp.BitstreamKind.RAW,
+                cuda_stream=cp.cuda.get_current_stream().ptr,
             )
         nvcomp, codec = self._nvcomp, self._codec
         assert nvcomp is not None and codec is not None
-        out_off = np.arange(k, dtype=np.int64) * cb
-        try:
-            if _nvcomp_major(nvcomp) >= 6:
-                srcs = nvcomp.as_arrays(aligned, aligned_off.tolist(), pay.tolist(), stream.ptr)
-                outs = nvcomp.as_arrays(dec, out_off.tolist(), [cb] * k, stream.ptr)
-                codec.decode(srcs, out=outs)
-                got = np.asarray(outs.buffer_sizes, np.int64)
-                ptrs = None
-            else:
-                base = aligned.data.ptr
-                views = [_DeviceSpan(base + o, p) for o, p in zip(aligned_off.tolist(), pay.tolist())]
-                outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
-                ifaces = [o.__cuda_array_interface__ for o in outs]
-                got = np.fromiter((i["shape"][0] for i in ifaces), np.int64, k)
-                ptrs = np.fromiter((i["data"][0] for i in ifaces), np.uint64, k)
-        except (ValueError, RuntimeError) as e:
-            raise ValueError(f"{lay.name}: a deflate chunk of {self.path} does not inflate ({e})") from None
-        bad = np.flatnonzero(got != cb)
-        if bad.size:
-            raise corrupt(int(bad[0]), f"inflates to {int(got[bad[0]]):,} bytes, not {cb:,}")
-        if ptrs is not None:
-            _kernel("copy_from_ptrs")(
-                ((k * 32 + 255) // 256,),
-                (256,),
-                (cp.asarray(ptrs), dec, cp.asarray(out_off), cp.asarray(got), np.int64(k)),
-            )
-            # QUIRK(nvCOMP 5): sync before releasing nvCOMP's own output buffers while copy_from_ptrs reads them.
-            stream.synchronize()
-        del outs, aligned
+
+        def check_sizes(got: np.ndarray) -> None:
+            bad_sz = np.flatnonzero(got != cb)
+            if bad_sz.size:
+                raise corrupt(int(bad_sz[0]), f"inflates to {int(got[bad_sz[0]]):,} bytes, not {cb:,}")
+
+        dec = _inflate_raw_deflate(
+            comp,
+            rel + 2,
+            sizes - _ZLIB_FRAMING,
+            np.full(k, cb, np.int64),
+            codec,
+            nvcomp,
+            check_sizes=check_sizes,
+            on_decode_error=lambda e: ValueError(f"{lay.name}: a deflate chunk of {self.path} does not inflate ({e})"),
+        )
         adler = _zlib_gpu.adler32_chunks(dec, cb, k).get()
         bad = np.flatnonzero(adler != expected)
         if bad.size:
