@@ -26,7 +26,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dynamic = [ "version" ]
-# Everything gatac imports itself, not only through scanpy; floors are scanpy's
+# Everything gatac imports itself, not only through scanpy; floors match scanpy's except anndata>=0.11
 dependencies = [
   "anndata>=0.11",
   "duckdb>=2",

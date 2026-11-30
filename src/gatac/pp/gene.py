@@ -165,17 +165,26 @@ def _cached_gene_annotation(_resolved: str, _mtime_ns: int, gtf_path: str, **kwa
     return load_gene_annotation(gtf_path, **kwargs)
 
 
-def _isin_categorical(series: cudf.Series, values: Iterable[str]) -> cudf.Series:
-    cats = series.dtype.categories.to_arrow().to_pylist()
-    pos = {v: i for i, v in enumerate(cats)}
-    keep = np.zeros(len(cats), dtype=np.bool_)
+def _isin_categorical(
+    series: cudf.Series,
+    values: Iterable[str],
+    cat_pos: dict[str, int] | None = None,
+) -> cudf.Series:
+    if cat_pos is None:
+        cats = series.dtype.categories.to_arrow().to_pylist()
+        cat_pos = {v: i for i, v in enumerate(cats)}
+    if not cat_pos:
+        return cudf.Series(cp.zeros(len(series), dtype=cp.bool_), index=series.index)
+    keep = np.zeros(len(cat_pos), dtype=np.bool_)
     for v in values:
-        if (idx := pos.get(v)) is not None:
+        if (idx := cat_pos.get(v)) is not None:
             keep[idx] = True
-    codes = series.cat.codes.values
-    valid = codes >= 0
-    mask = cp.zeros(len(codes), dtype=cp.bool_)
-    mask[valid] = cp.asarray(keep)[codes[valid]]
+    keep_d = cp.asarray(keep)
+    if not series.has_nulls:
+        mask = keep_d[series.cat.codes.values]
+    else:
+        valid = ~series.isna().values
+        mask = valid & keep_d[series.cat.codes.fillna(0).values]
     return cudf.Series(mask, index=series.index)
 
 
@@ -234,7 +243,12 @@ def create_gene_matrix_gpu(
     if len(valid_chroms) == 0:
         raise ValueError("No valid chromosomes in gene annotation after exclusion")
 
-    fragments_for_counting = fragments_df[_isin_categorical(fragments_df["chrom"], valid_chroms)]
+    chrom_cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
+    chrom_code = {c: i for i, c in enumerate(chrom_cats)}
+    barcode_cats = fragments_df["barcode"].dtype.categories.to_arrow().to_pylist()
+    barcode_cat_pos = {b: i for i, b in enumerate(barcode_cats)}
+
+    fragments_for_counting = fragments_df[_isin_categorical(fragments_df["chrom"], valid_chroms, chrom_code)]
 
     if cell_metadata is None:
         logger.debug("Filtering cells by unique fragment count")
@@ -253,7 +267,11 @@ def create_gene_matrix_gpu(
             cell_metadata = cell_metadata[cell_metadata["n_unique"] >= min_fragments_per_cell]
         else:
             subset_frags = fragments_for_counting[
-                _isin_categorical(fragments_for_counting["barcode"], cell_metadata["barcode"].to_arrow().to_pylist())
+                _isin_categorical(
+                    fragments_for_counting["barcode"],
+                    cell_metadata["barcode"].to_arrow().to_pylist(),
+                    barcode_cat_pos,
+                )
             ]
             barcode_counts = subset_frags.groupby("barcode", observed=True).agg({"count": ["sum", "size"]})
             barcode_counts.columns = ["n_total", "n_unique"]
@@ -266,14 +284,14 @@ def create_gene_matrix_gpu(
 
         valid_barcodes = cell_metadata["barcode"]
 
-    fragments_df = fragments_df[
-        _isin_categorical(fragments_df["barcode"], valid_barcodes.to_arrow().to_pylist())
-        & _isin_categorical(fragments_df["chrom"], valid_chroms)
+    fragments_df = fragments_for_counting[
+        _isin_categorical(
+            fragments_for_counting["barcode"],
+            valid_barcodes.to_arrow().to_pylist(),
+            barcode_cat_pos,
+        )
     ]
-
-    barcode_cats = fragments_df["barcode"].dtype.categories.to_arrow().to_pylist()
-    barcode_cat_pos = {b: i for i, b in enumerate(barcode_cats)}
-    chrom_cats = fragments_df["chrom"].dtype.categories.to_arrow().to_pylist()
+    del fragments_for_counting
 
     barcode_codes = fragments_df["barcode"].cat.codes.values
     barcode_list = sorted(barcode_cats[c] for c in cp.unique(barcode_codes).get().tolist())
@@ -294,7 +312,6 @@ def create_gene_matrix_gpu(
     del by_chrom, fragments_df
     chrom_bounds = cp.searchsorted(chrom_codes, cp.arange(len(chrom_cats) + 1, dtype=cp.int32)).get()
     del chrom_codes
-    chrom_code = {c: i for i, c in enumerate(chrom_cats)}
 
     gene_df = gene_df[gene_df["chrom"].isin(valid_chroms)]
     gene_df = gene_df.reset_index(drop=True)

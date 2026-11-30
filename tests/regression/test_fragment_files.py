@@ -815,7 +815,7 @@ def test_gene_score_model_expression_evaluator():
     from gatac.pp.genescore import _eval_gene_model
 
     x = cp.asarray([-5000.0, 0.0, 2500.0], dtype=cp.float64)
-    got = _eval_gene_model("exp(-abs(x)/5000) + exp(-1)", x).get()
+    got = _eval_gene_model("  exp(-abs(x)/5000) + exp(-1)  ", x).get()
     expected = np.exp(-np.abs(x.get()) / 5000.0) + np.exp(-1.0)
     np.testing.assert_allclose(got, expected)
 
@@ -826,7 +826,7 @@ def test_gene_score_model_expression_evaluator():
     got_fn = _eval_gene_model(lambda v: cp.sqrt(cp.abs(v)), x).get()
     np.testing.assert_allclose(got_fn, np.sqrt(np.abs(x.get())))
 
-    for bad in ("__import__('os')", "x.sum()", "True"):
+    for bad in ("__import__('os')", "x.sum()", "True", "abs(x, x) + x", "exp()", "exp(x, out=x)", "log(x, 10)"):
         with pytest.raises(ValueError, match="Unsupported expression in geneModel"):
             _eval_gene_model(bad, x)
 

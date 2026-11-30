@@ -153,9 +153,9 @@ def _copy_spans(src, dst, src_off, dst_off, size) -> None:
 
 
 def _nvcomp():
-    # QUIRK(cuDF / nvCOMP): import cudf before nvidia.nvcomp so cuDF loads its pinned libnvcomp first.
     import sys
 
+    # QUIRK(cuDF / nvCOMP): import cudf before nvidia.nvcomp so cuDF loads its pinned libnvcomp first.
     import cudf  # noqa: F401
 
     # QUIRK(nvidia namespace pkg): some environments ship a non-namespace nvidia/__init__.py hiding sibling installs.
@@ -173,7 +173,6 @@ def _nvcomp():
 def _gpu_available() -> bool:
     """Whether :func:`_make_parquet_gpu` can run here (cupy, cudf and nvCOMP import)."""
     try:
-        import cudf  # noqa: F401
         import cupy  # noqa: F401
 
         _nvcomp()
@@ -254,13 +253,15 @@ def _inflate_raw_deflate(
     codec,
     nvcomp,
     *,
-    check_sizes: Callable[[np.ndarray], None] | None = None,
-    on_decode_error: Callable[[Exception], Exception] | None = None,
+    check_sizes: Callable[[np.ndarray], None],
+    on_decode_error: Callable[[Exception], Exception],
 ):
     """Inflate ``len(pay)`` raw Deflate spans from ``buf`` into one contiguous device byte buffer."""
     import cupy as cp
 
     k = len(pay)
+    if k == 0:
+        return cp.empty(0, cp.uint8)
     # QUIRK(nvCOMP): raw Deflate inputs must be 4-byte aligned.
     aligned_off = np.zeros(k, np.int64)
     aligned_off[1:] = np.cumsum((pay + 7) // 8 * 8)[:-1]
@@ -276,12 +277,8 @@ def _inflate_raw_deflate(
         try:
             codec.decode(srcs, out=outs)
         except (ValueError, RuntimeError) as e:
-            if on_decode_error is not None:
-                raise on_decode_error(e) from None
-            raise
-        got = np.asarray(outs.buffer_sizes, np.int64)
-        if check_sizes is not None:
-            check_sizes(got)
+            raise on_decode_error(e) from None
+        check_sizes(np.asarray(outs.buffer_sizes, np.int64))
         return out
     # QUIRK(nvCOMP 5 / cuDF 26.02-26.10): decode allocates new output buffers that must be gathered by pointer.
     base = aligned.data.ptr
@@ -290,13 +287,12 @@ def _inflate_raw_deflate(
         outs = codec.decode(nvcomp.as_arrays(views, stream.ptr))
         ifaces = [o.__cuda_array_interface__ for o in outs]
     except (ValueError, RuntimeError) as e:
-        if on_decode_error is not None:
-            raise on_decode_error(e) from None
-        raise
+        raise on_decode_error(e) from None
     del views
     got = np.fromiter((i["shape"][0] for i in ifaces), np.int64, k)
-    if check_sizes is not None:
-        check_sizes(got)
+    check_sizes(got)
+    if (got > out_sizes).any():
+        raise ValueError("Inflated span exceeds destination buffer size")
     ptrs = cp.asarray(np.fromiter((i["data"][0] for i in ifaces), np.uint64, k))
     _kernel("copy_from_ptrs")(
         ((k * 32 + 255) // 256,), (256,), (ptrs, out, cp.asarray(out_off), cp.asarray(got), np.int64(k))

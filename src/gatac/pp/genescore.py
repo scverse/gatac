@@ -84,7 +84,7 @@ def _eval_expr(node: ast.AST, x: cp.ndarray):
         return _GENE_MODEL_UNARY[type(node.op)](_eval_expr(node.operand, x))
     if isinstance(node, ast.BinOp) and type(node.op) in _GENE_MODEL_BINARY:
         return _GENE_MODEL_BINARY[type(node.op)](_eval_expr(node.left, x), _eval_expr(node.right, x))
-    if isinstance(node, ast.Call) and not node.keywords:
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
         fn_name: str | None = None
         if isinstance(node.func, ast.Name):
             fn_name = node.func.id
@@ -95,7 +95,7 @@ def _eval_expr(node: ast.AST, x: cp.ndarray):
         ):
             fn_name = node.func.attr
         if fn_name in _GENE_MODEL_FUNCS:
-            return _GENE_MODEL_FUNCS[fn_name](*(_eval_expr(arg, x) for arg in node.args))
+            return _GENE_MODEL_FUNCS[fn_name](_eval_expr(node.args[0], x))
     raise ValueError(f"Unsupported expression in geneModel: {ast.unparse(node)!r}")
 
 
@@ -109,7 +109,7 @@ def _eval_gene_model(model: str | Callable, x: cp.ndarray) -> cp.ndarray:
     """
     if callable(model):
         return cp.asarray(model(x), dtype=cp.float64)
-    return cp.asarray(_eval_expr(ast.parse(model, mode="eval"), x), dtype=cp.float64)
+    return cp.asarray(_eval_expr(ast.parse(model.strip(), mode="eval"), x), dtype=cp.float64)
 
 
 def load_gene_score_annotation(
@@ -587,8 +587,10 @@ def make_gene_score_matrix(
         when it is None, and otherwise written as it is built, one file at
         a time, and returned opened from the file in backed mode.
     gene_model
-        ArchR ``geneModel``: an expression string in ``x`` (signed distance to
-        TSS), or a Python callable ``f(x)->weight``.
+        ArchR ``geneModel``: an arithmetic expression string in ``x`` (signed
+        distance to TSS) using ``+``, ``-``, ``*``, ``/``, ``**`` and unary
+        ``exp``, ``abs``, ``sqrt``, ``log``, ``log2``, ``log10``, or a Python
+        callable ``f(x) -> weight`` for arbitrary expressions.
     tile_size, ceiling, scale_to, gene_scale_factor
         ArchR tiling / capping / normalisation / gene-width-weight parameters.
     extend_upstream, extend_downstream

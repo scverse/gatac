@@ -662,7 +662,7 @@ def main():
     genescore_parser.add_argument(
         "--gene-model",
         default="exp(-abs(x)/5000) + exp(-1)",
-        help="ArchR geneModel expression in x (signed distance to TSS)",
+        help="ArchR geneModel expression in x (+, -, *, /, ** and exp, abs, sqrt, log, log2, log10)",
     )
     genescore_parser.add_argument("--tile-size", type=int, default=500, help="Tile size (bp)")
     genescore_parser.add_argument(
