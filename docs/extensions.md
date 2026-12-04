@@ -66,18 +66,18 @@ chromafold = "gatac_chromafold.cli:register"
   argparse subparsers and adds its own, with the handler in `func`, as the
   built-in commands do:
 
-  ```python
-  def register(subparsers):
-      p = subparsers.add_parser("chromafold", help="Predict contact maps from scATAC-seq")
-      p.add_argument("input", help="Fragments .parquet file")
-      p.set_defaults(func=run)
+    ```python
+    def register(subparsers):
+        p = subparsers.add_parser("chromafold", help="Predict contact maps from scATAC-seq")
+        p.add_argument("input", help="Fragments .parquet file")
+        p.set_defaults(func=run)
 
 
-  def run(args): ...
-  ```
+    def run(args): ...
+    ```
 
-  An extension whose commands fail to load prints a warning and leaves the
-  other commands working.
+    An extension whose commands fail to load prints a warning and leaves the
+    other commands working.
 
 Name the distribution `gatac-<name>` and the module `gatac_<name>`.
 
