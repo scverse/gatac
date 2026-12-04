@@ -70,6 +70,26 @@ def _kvikio():
     return kvikio
 
 
+def _is_device_mem(arr) -> bool:
+    """Whether ``arr`` resides in plain CUDA device memory."""
+    import cupy as cp
+
+    if arr.nbytes == 0:
+        return True
+    rt = cp.cuda.runtime
+    return bool(rt.pointerGetAttributes(arr.data.ptr).type == rt.memoryTypeDevice)
+
+
+def _device_empty(nbytes: int):
+    """Plain device uint8 buffer of ``nbytes`` bytes."""
+    import cupy as cp
+
+    n = int(nbytes)
+    # QUIRK(kvikio / RMM): GDS pread cannot target CUDA managed memory; allocate raw device memory outside CuPy's pool.
+    mem = cp.cuda.Memory(max(n, 1))
+    return cp.ndarray((n,), cp.uint8, cp.cuda.MemoryPointer(mem, 0))
+
+
 @dataclass
 class _Layout:
     """Where the bytes of a 1-D dataset are in the file."""
@@ -196,11 +216,12 @@ class _Reader:
     def __exit__(self, *exc):
         self.close()
 
-    def _pread(self, buf, nbytes: int, offset: int) -> None:
+    def _pread(self, buf, nbytes: int, offset: int, *, sync: bool = True) -> None:
         import cupy as cp
 
-        # QUIRK(kvikio): pread writes outside the CUDA stream; sync so no queued kernel still uses buf.
-        cp.cuda.get_current_stream().synchronize()
+        if sync:
+            # QUIRK(kvikio): pread writes outside the CUDA stream; sync so no queued kernel still uses buf.
+            cp.cuda.get_current_stream().synchronize()
         got = self.fh.pread(buf, nbytes, offset).get()
         if got != nbytes:
             raise OSError(f"{self.path}: read {got:,} of {nbytes:,} bytes at offset {offset:,}; is the file truncated?")
@@ -225,16 +246,29 @@ class _Reader:
         import cupy as cp
 
         isz = lay.dtype.itemsize
-        if dst.dtype == lay.dtype and dst.flags.c_contiguous:
-            self._pread(dst, (e1 - e0) * isz, lay.offset + e0 * isz)
+        n = e1 - e0
+        if dst.dtype == lay.dtype and dst.flags.c_contiguous and _is_device_mem(dst):
+            self._pread(dst, n * isz, lay.offset + e0 * isz)
             return
-        step = max(1, self.block_bytes // isz)
-        stage = cp.empty(min(step, e1 - e0), lay.dtype)
-        for a in range(e0, e1, step):
+        half = max(isz, self.block_bytes // 2)
+        step = min(n, max(1, half // isz)) if n * isz > self.block_bytes else n
+        n_bufs = 2 if n > step else 1
+        bufs = [_device_empty(step * isz) for _ in range(n_bufs)]
+        events: list[Any] = [None] * n_bufs
+        stream = cp.cuda.get_current_stream()
+        for idx, a in enumerate(range(e0, e1, step)):
             b = min(a + step, e1)
-            self._pread(stage, (b - a) * isz, lay.offset + a * isz)
-            dst[a - e0 : b - e0] = stage[: b - a]
-        cp.cuda.get_current_stream().synchronize()
+            nb = (b - a) * isz
+            slot = idx % n_bufs
+            ev = events[slot]
+            if ev is not None:
+                ev.synchronize()
+            self._pread(bufs[slot][:nb], nb, lay.offset + a * isz, sync=False)
+            dst[a - e0 : b - e0] = bufs[slot][:nb].view(lay.dtype)
+            done = cp.cuda.Event()
+            done.record(stream)
+            events[slot] = done
+        stream.synchronize()
 
     def _blocks(self, lay: _Layout, c0: int, c1: int) -> Iterator[tuple[int, int]]:
         """Yield the runs of chunks that are read with one pread each.
@@ -259,21 +293,34 @@ class _Reader:
         L, isz = lay.chunk_len, lay.dtype.itemsize
         chunk_offsets, chunk_sizes = lay.chunks()
         cb = L * isz
+        blocks = list(self._blocks(lay, e0 // L, -(-e1 // L)))
+        max_span = max(
+            int((chunk_offsets[ca:cz] + chunk_sizes[ca:cz]).max()) - int(chunk_offsets[ca:cz].min())
+            for ca, cz in blocks
+        )
+        max_chunks = max(cz - ca for ca, cz in blocks)
+        comp = _device_empty(max_span)
+        compact = None
         stream = cp.cuda.get_current_stream()
-        for ca, cz in self._blocks(lay, e0 // L, -(-e1 // L)):
+        for ca, cz in blocks:
             k = cz - ca
             offs = chunk_offsets[ca:cz]
             lo = int(offs.min())
             span = int((offs + chunk_sizes[ca:cz]).max()) - lo
-            comp = cp.empty(span, cp.uint8)
-            self._pread(comp, span, lo)
+            buf = comp[:span]
+            self._pread(buf, span, lo)
             rel = offs - lo
             if lay.compressed:
-                dec = self._inflate(lay, ca, comp, rel, chunk_sizes[ca:cz], cb)
+                dec = self._inflate(lay, ca, buf, rel, chunk_sizes[ca:cz], cb)
             else:
-                dec = cp.empty(k * cb, cp.uint8)
-                _copy_spans(comp, dec, rel, np.arange(k, dtype=np.int64) * cb, np.full(k, cb, np.int64))
-            del comp
+                expected = np.arange(k, dtype=np.int64) * cb
+                if span == k * cb and np.array_equal(rel, expected):
+                    dec = buf
+                else:
+                    if compact is None:
+                        compact = _device_empty(max_chunks * cb)
+                    dec = compact[: k * cb]
+                    _copy_spans(buf, dec, rel, expected, np.full(k, cb, np.int64))
             if lay.shuffled:
                 dec = cp.ascontiguousarray(dec.reshape(k, isz, L).transpose(0, 2, 1)).reshape(-1)
             vals = dec.view(lay.dtype)
@@ -629,7 +676,7 @@ def read_whole(
     GPU's free memory. Values keep their stored dtype. Index arrays are int32
     when the shape and the number of entries fit, int64 otherwise, as scipy
     builds them (anndata reads them so from 0.14). With ``to_gpu=True``, a cupy CSR matrix (float32, or
-    float64 if stored so, and int32 indices, as cupy requires).
+    float64 if stored so; int32 index arrays when ``nnz <= 2**31 - 1``, int64 otherwise).
     """
     import cupy as cp
     import scipy.sparse as sp
@@ -649,16 +696,12 @@ def read_whole(
         if to_gpu:
             import cupyx.scipy.sparse as cusp
 
-            if nnz > _INT32_MAX:
-                raise ValueError(
-                    f"{m.path} holds a matrix of {nnz:,} entries; cupy's CSR matrices hold at most 2**31 - 1. "
-                    "Read it with to_gpu=False"
-                )
             dtype = stored if stored in (np.dtype(np.float32), np.dtype(np.float64)) else np.dtype(np.float32)
-            data, indices = cp.empty(nnz, dtype), cp.empty(nnz, cp.int32)
+            idx = np.dtype(np.int32 if nnz <= _INT32_MAX else np.int64)
+            data, indices = cp.empty(nnz, dtype), cp.empty(nnz, idx)
             if nnz:
                 read(0, nnz, data, indices)
-            return cusp.csr_matrix((data, indices, cp.asarray(m.indptr.astype(np.int32))), shape=m.shape)
+            return cusp.csr_matrix((data, indices, cp.asarray(m.indptr.astype(idx, copy=False))), shape=m.shape)
 
         idx = np.dtype(np.int32 if max(n_rows, n_cols, nnz) <= _INT32_MAX else np.int64)
         data, indices = np.empty(nnz, stored), np.empty(nnz, idx)
@@ -786,18 +829,18 @@ def gpu_csr(source, key: str = "X", *, rows=None, features=None):
     """
     The float32 cupy CSR matrix of ``source`` (as in :func:`open_counts`), read straight onto the GPU.
 
-    cupy's CSR matrices index entries with int32: more than 2**31 - 1
-    entries raise; use :func:`open_counts` or :func:`iter_row_chunks`.
+    Index arrays are int32 when ``nnz <= 2**31 - 1`` and int64 otherwise.
     """
     import cupy as cp
     import cupyx.scipy.sparse as cusp
 
     C = open_counts(source, key, rows=rows, features=features, chunk_size=np.iinfo(np.int32).max)
     try:
-        if C.indptr.size and int(C.indptr[-1]) > np.iinfo(np.int32).max:
-            raise ValueError("More than 2**31 - 1 entries: read the matrix in chunks (open_counts, iter_row_chunks)")
-        data, indices = cp.asarray(C._data), cp.asarray(C._indices)
-        return cusp.csr_matrix((data.astype(cp.float32), indices, C.indptr.astype(cp.int32)), shape=C.shape)
+        nnz = int(C.indptr[-1]) if C.indptr.size else 0
+        idx = cp.int32 if nnz <= _INT32_MAX else cp.int64
+        data = cp.asarray(C._data).astype(cp.float32, copy=False)
+        indices = cp.asarray(C._indices).astype(idx, copy=False)
+        return cusp.csr_matrix((data, indices, C.indptr.astype(idx, copy=False)), shape=C.shape)
     finally:
         C.close()
 

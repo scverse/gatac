@@ -125,12 +125,12 @@ def _normalize_rows_inplace(X: cusp.csr_matrix, weights: cp.ndarray) -> None:
     X.data *= weights[X.indices]
 
     norms_sq = cp.empty(n_rows, dtype=cp.float32)
-    indptr32 = X.indptr.astype(cp.int32, copy=False)
+    indptr64 = X.indptr.astype(cp.int64, copy=False)
     _launch_1d(
         _row_norms_sq_kernel,
         n_rows,
         X.data,
-        indptr32,
+        indptr64,
         norms_sq,
         np.int32(n_rows),
     )
@@ -145,7 +145,7 @@ def _normalize_rows_inplace(X: cusp.csr_matrix, weights: cp.ndarray) -> None:
         _scale_rows_kernel,
         n_rows,
         X.data,
-        indptr32,
+        indptr64,
         inv_norms,
         np.int32(n_rows),
     )
@@ -210,12 +210,12 @@ def _spectral_mf(
     degree_inv = (cp.float32(1.0) / degree).astype(cp.float32)
 
     sqrt_dinv = cp.sqrt(degree_inv).astype(cp.float32)
-    indptr32 = X.indptr.astype(cp.int32, copy=False)
+    indptr64 = X.indptr.astype(cp.int64, copy=False)
     _launch_1d(
         _scale_rows_kernel,
         n_cells,
         X.data,
-        indptr32,
+        indptr64,
         sqrt_dinv,
         np.int32(n_cells),
     )
