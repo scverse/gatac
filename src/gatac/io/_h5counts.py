@@ -499,6 +499,7 @@ class _Matrix:
             if not manager.is_open:
                 manager.open()
             h5 = manager._file
+            assert h5 is not None
             if h5.mode == "r+":
                 # QUIRK(kvikio / h5py): kvikio reads through its own fd, so flush buffered h5py writes first.
                 h5.flush()

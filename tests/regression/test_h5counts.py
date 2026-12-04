@@ -219,8 +219,7 @@ def _rich_adata() -> ad.AnnData:
             {"group": pd.Categorical(["a", "b", "c"] * (N_ROWS // 3))}, index=[f"c{i}" for i in range(N_ROWS)]
         ),
         var=pd.DataFrame(index=[f"f{j}" for j in range(N_COLS)]),
-        # anndata annotates obsm values as Sequence, arrays work
-        obsm={"X_emb": np.arange(N_ROWS * 2, dtype=np.float32).reshape(N_ROWS, 2)},  # type: ignore[dict-item]
+        obsm={"X_emb": np.arange(N_ROWS * 2, dtype=np.float32).reshape(N_ROWS, 2)},
         uns={"params": {"k": 3}},
     )
     a.layers["normalized"] = sp.csr_matrix(X / 7.0)  # float64

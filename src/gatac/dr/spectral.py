@@ -447,15 +447,15 @@ def spectral(
     else:
         feat_mask = None
 
+    n = adata.n_obs
+    m = adata.n_vars if feat_mask is None else int(feat_mask.sum())
     if backed:
         X = None
-        n = adata.n_obs
-        m = adata.n_vars if feat_mask is None else int(feat_mask.sum())
     else:
         X = adata.X
+        assert X is not None
         if feat_mask is not None:
-            X = X[:, feat_mask]  # type: ignore[index]
-        n, m = X.shape  # type: ignore[union-attr]
+            X = X[:, feat_mask]
 
     max_comps = min(n - 1, m - 1)
     if n_comps > max_comps:

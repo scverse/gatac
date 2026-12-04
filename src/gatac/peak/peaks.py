@@ -1159,7 +1159,7 @@ def make_matrix(
 
         new_adata = AD(
             X=count_matrix,
-            obs=adata.obs.copy(),  # type: ignore[arg-type]
+            obs=adata.obs.copy(),
             var=var_df,
         )
         return new_adata

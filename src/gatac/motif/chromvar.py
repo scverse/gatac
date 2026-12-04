@@ -807,8 +807,10 @@ def compute_deviations(
             "removed after sample_bg_peaks()? Run it again on these peaks"
         )
     motif_match = adata.varm["motif_match"]
+    assert motif_match.shape[1] is not None
+    n_motifs = int(motif_match.shape[1])
     if motif_batch_size < 0:
-        motif_batch_size = min(100, motif_match.shape[1])
+        motif_batch_size = min(100, n_motifs)
     motif_batch_size = max(1, motif_batch_size)
     rows_per_chunk = batch_size * max(1, -(-rows_per_chunk // batch_size))
 
@@ -843,7 +845,6 @@ def compute_deviations(
         expectation_obs = np.asarray(X.sum(1), dtype=np.float32).reshape((n_obs, 1))  # type: ignore[union-attr]
     expectation_var /= expectation_var.sum()
 
-    n_motifs = motif_match.shape[1]
     n_bg_peaks = bg_peaks.shape[1]
     bg_peaks_gpu = cp.asarray(bg_peaks)
     motif_batches = list(range(0, n_motifs, motif_batch_size))
@@ -916,7 +917,7 @@ def compute_deviations(
         logger.info(f"Computed chromVAR deviations: {dev.shape}. Stored in adata.obsm['{key_added}']")
 
     if return_adata:
-        dev_adata = AnnData(dev.astype(np.float32, copy=False), obs=adata.obs.copy())  # type: ignore[arg-type]
+        dev_adata = AnnData(dev.astype(np.float32, copy=False), obs=adata.obs.copy())
         dev_adata.var_names = motif_names
         return dev_adata
     return None
