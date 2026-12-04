@@ -41,12 +41,12 @@ __all__ = [
 _scale_rows_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
-    void scale_rows(float* data, const int* indptr,
+    void scale_rows(float* data, const long long* indptr,
                     const float* scale, int n_rows) {
         int row = blockIdx.x * blockDim.x + threadIdx.x;
         if (row < n_rows) {
             float s = scale[row];
-            for (int j = indptr[row]; j < indptr[row + 1]; j++) {
+            for (long long j = indptr[row]; j < indptr[row + 1]; j++) {
                 data[j] *= s;
             }
         }
@@ -58,12 +58,12 @@ _scale_rows_kernel = cp.RawKernel(
 _row_norms_sq_kernel = cp.RawKernel(
     r"""
     extern "C" __global__
-    void row_norms_sq(const float* data, const int* indptr,
+    void row_norms_sq(const float* data, const long long* indptr,
                       float* norms, int n_rows) {
         int row = blockIdx.x * blockDim.x + threadIdx.x;
         if (row < n_rows) {
             float s = 0.0f;
-            for (int j = indptr[row]; j < indptr[row + 1]; j++) {
+            for (long long j = indptr[row]; j < indptr[row + 1]; j++) {
                 s += data[j] * data[j];
             }
             norms[row] = s;

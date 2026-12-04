@@ -77,10 +77,22 @@ _METHOD_ALIASES = {
 }
 
 
-_tfidf_kernel = cp.RawKernel(
-    r"""
-    extern "C" __global__
-    void tfidf(float* data, const int* indices, const int* indptr,
+_IDX_CTYPES = {
+    np.dtype(np.int32): "int",
+    np.dtype(np.int64): "long long",
+}
+
+
+def _csr_index_arrays(X: cusp.csr_matrix) -> tuple[cp.ndarray, cp.ndarray, np.dtype]:
+    idx_dtype = np.dtype(np.int32) if X.indices.dtype == cp.int32 and X.indptr.dtype == cp.int32 else np.dtype(np.int64)
+    return X.indices.astype(idx_dtype, copy=False), X.indptr.astype(idx_dtype, copy=False), idx_dtype
+
+
+_tfidf_module = cp.RawModule(
+    code=r"""
+    template <typename TI>
+    __global__
+    void tfidf(float* data, const TI* indices, const TI* indptr,
                const float* idf, const float* inv_depth,
                const float scale_to, const int method,
                const int binarize, const int n_rows) {
@@ -88,10 +100,10 @@ _tfidf_kernel = cp.RawKernel(
         int lane = threadIdx.x & 31;
         if (warp >= n_rows) return;
 
-        int s = indptr[warp], e = indptr[warp + 1];
+        TI s = indptr[warp], e = indptr[warp + 1];
         float inv = inv_depth[warp];
 
-        for (int j = s + lane; j < e; j += 32) {
+        for (TI j = s + lane; j < e; j += 32) {
             float x  = binarize ? 1.0f : data[j];
             float tf = x * inv;
             float w  = idf[indices[j]];
@@ -103,8 +115,13 @@ _tfidf_kernel = cp.RawKernel(
         }
     }
     """,
-    "tfidf",
+    options=("-std=c++14",),
+    name_expressions=[f"tfidf<{t}>" for t in _IDX_CTYPES.values()],
 )
+
+
+def _tfidf_kernel(idx_dtype: np.dtype):
+    return _tfidf_module.get_function(f"tfidf<{_IDX_CTYPES[np.dtype(idx_dtype)]}>")
 
 
 def _launch_warp_per_row(kernel, n_rows: int, *args) -> None:
@@ -116,21 +133,22 @@ def _launch_warp_per_row(kernel, n_rows: int, *args) -> None:
 
 # QUIRK(cuSPARSE / CuPy): csr_matrix @ v and SpMM are nondeterministic run-to-run (measured max |d| 2.9e-3
 # on 27M-nnz PBMC), so use a fixed-order warp-per-row double-accumulating reduction for bitwise reproducibility.
-_csr_spmv_kernel = cp.RawKernel(
-    r"""
-    extern "C" __global__
+_csr_spmv_module = cp.RawModule(
+    code=r"""
+    template <typename TI>
+    __global__
     void csr_spmv(const float* __restrict__ data,
-                  const int* __restrict__ indices,
-                  const int* __restrict__ indptr,
+                  const TI* __restrict__ indices,
+                  const TI* __restrict__ indptr,
                   const float* __restrict__ x,
                   float* __restrict__ y, const int n_rows) {
         int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
         int lane = threadIdx.x & 31;
         if (warp >= n_rows) return;
 
-        int s = indptr[warp], e = indptr[warp + 1];
+        TI s = indptr[warp], e = indptr[warp + 1];
         double acc = 0.0;
-        for (int j = s + lane; j < e; j += 32)
+        for (TI j = s + lane; j < e; j += 32)
             acc += (double)data[j] * (double)x[indices[j]];
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
@@ -138,18 +156,24 @@ _csr_spmv_kernel = cp.RawKernel(
         if (lane == 0) y[warp] = (float)acc;
     }
     """,
-    "csr_spmv",
+    options=("-std=c++14",),
+    name_expressions=[f"csr_spmv<{t}>" for t in _IDX_CTYPES.values()],
 )
+
+
+def _csr_spmv_kernel(idx_dtype: np.dtype):
+    return _csr_spmv_module.get_function(f"csr_spmv<{_IDX_CTYPES[np.dtype(idx_dtype)]}>")
 
 
 def _spmv(A: cusp.csr_matrix, x: cp.ndarray, out: cp.ndarray) -> cp.ndarray:
     """``out = A @ x`` for a float32 CSR *A*, with a fixed summation order."""
+    indices, indptr, idx_dtype = _csr_index_arrays(A)
     _launch_warp_per_row(
-        _csr_spmv_kernel,
+        _csr_spmv_kernel(idx_dtype),
         A.shape[0],
         A.data,
-        A.indices,
-        A.indptr,
+        indices,
+        indptr,
         x,
         out,
         np.int32(A.shape[0]),
@@ -158,12 +182,13 @@ def _spmv(A: cusp.csr_matrix, x: cp.ndarray, out: cp.ndarray) -> cp.ndarray:
 
 
 _CSR_SPMM_TILE = 8
-_csr_spmm_kernel = cp.RawKernel(
-    r"""
-    extern "C" __global__
+_csr_spmm_module = cp.RawModule(
+    code=r"""
+    template <typename TI>
+    __global__
     void csr_spmm(const float* __restrict__ data,
-                  const int* __restrict__ indices,
-                  const int* __restrict__ indptr,
+                  const TI* __restrict__ indices,
+                  const TI* __restrict__ indptr,
                   const float* __restrict__ B,
                   float* __restrict__ C,
                   const int n_rows, const int n_cols) {
@@ -172,13 +197,13 @@ _csr_spmm_kernel = cp.RawKernel(
         int lane = threadIdx.x & 31;
         if (warp >= n_rows) return;
 
-        int s = indptr[warp], e = indptr[warp + 1];
+        TI s = indptr[warp], e = indptr[warp + 1];
         for (int c0 = 0; c0 < n_cols; c0 += TILE) {
             int cn = min(TILE, n_cols - c0);
             double acc[TILE];
             #pragma unroll
             for (int t = 0; t < TILE; ++t) acc[t] = 0.0;
-            for (int j = s + lane; j < e; j += 32) {
+            for (TI j = s + lane; j < e; j += 32) {
                 double v = (double)data[j];
                 const float* brow = B + (size_t)indices[j] * n_cols + c0;
                 #pragma unroll
@@ -197,20 +222,26 @@ _csr_spmm_kernel = cp.RawKernel(
         }
     }
     """,
-    "csr_spmm",
+    options=("-std=c++14",),
+    name_expressions=[f"csr_spmm<{t}>" for t in _IDX_CTYPES.values()],
 )
+
+
+def _csr_spmm_kernel(idx_dtype: np.dtype):
+    return _csr_spmm_module.get_function(f"csr_spmm<{_IDX_CTYPES[np.dtype(idx_dtype)]}>")
 
 
 def _spmm(A: cusp.csr_matrix, B: cp.ndarray) -> cp.ndarray:
     """``A @ B`` for float32 CSR *A* and dense ``(A.shape[1], c)`` *B*."""
     B = cp.ascontiguousarray(B, dtype=cp.float32)
     out = cp.empty((A.shape[0], B.shape[1]), dtype=cp.float32)
+    indices, indptr, idx_dtype = _csr_index_arrays(A)
     _launch_warp_per_row(
-        _csr_spmm_kernel,
+        _csr_spmm_kernel(idx_dtype),
         A.shape[0],
         A.data,
-        A.indices,
-        A.indptr,
+        indices,
+        indptr,
         B,
         out,
         np.int32(A.shape[0]),
@@ -408,8 +439,7 @@ def tfidf_gpu(
     n_cells = X.shape[0]
 
     X.data = X.data.astype(cp.float32, copy=False)
-    indices32 = X.indices.astype(cp.int32, copy=False)
-    indptr32 = X.indptr.astype(cp.int32, copy=False)
+    indices, indptr, idx_dtype = _csr_index_arrays(X)
 
     if inv_depth is None:
         depth = _cell_depth(X, binarize)
@@ -429,11 +459,11 @@ def tfidf_gpu(
         idf = idf.astype(cp.float32, copy=False)
 
     _launch_warp_per_row(
-        _tfidf_kernel,
+        _tfidf_kernel(idx_dtype),
         n_cells,
         X.data,
-        indices32,
-        indptr32,
+        indices,
+        indptr,
         idf,
         inv_depth,
         np.float32(scale_to),
@@ -1017,7 +1047,7 @@ def _tfidf_host_chunked(
         inv_depth = (cp.float32(1.0) / cp.maximum(depth, 1.0)).astype(cp.float32)
 
         _launch_warp_per_row(
-            _tfidf_kernel,
+            _tfidf_kernel(np.dtype(np.int32)),
             n_rows,
             d_data,
             d_indices,
@@ -1110,10 +1140,11 @@ def project_lsi(model: LSIModel, X_new) -> np.ndarray:
     return emb
 
 
-_cluster_sums_kernel = cp.RawKernel(
-    r"""
-    extern "C" __global__
-    void cluster_sums(const float* data, const int* indices, const int* indptr,
+_cluster_sums_module = cp.RawModule(
+    code=r"""
+    template <typename TI>
+    __global__
+    void cluster_sums(const float* data, const TI* indices, const TI* indptr,
                       const int* cluster, float* group,
                       const int n_features, const int binarize,
                       const int n_rows) {
@@ -1122,14 +1153,19 @@ _cluster_sums_kernel = cp.RawKernel(
         if (warp >= n_rows) return;
 
         float* row = group + (long long)cluster[warp] * (long long)n_features;
-        int s = indptr[warp], e = indptr[warp + 1];
-        for (int j = s + lane; j < e; j += 32) {
+        TI s = indptr[warp], e = indptr[warp + 1];
+        for (TI j = s + lane; j < e; j += 32) {
             atomicAdd(row + indices[j], binarize ? 1.0f : data[j]);
         }
     }
     """,
-    "cluster_sums",
+    options=("-std=c++14",),
+    name_expressions=[f"cluster_sums<{t}>" for t in _IDX_CTYPES.values()],
 )
+
+
+def _cluster_sums_kernel(idx_dtype: np.dtype):
+    return _cluster_sums_module.get_function(f"cluster_sums<{_IDX_CTYPES[np.dtype(idx_dtype)]}>")
 
 
 def feature_accessibility(X, binarize: bool = True) -> np.ndarray:
@@ -1331,12 +1367,13 @@ def cluster_var_features(
     codes_gpu = cp.asarray(codes.astype(np.int32))
 
     def _accumulate(Xg: cusp.csr_matrix, code_slice: cp.ndarray) -> None:
+        indices, indptr, idx_dtype = _csr_index_arrays(Xg)
         _launch_warp_per_row(
-            _cluster_sums_kernel,
+            _cluster_sums_kernel(idx_dtype),
             Xg.shape[0],
             Xg.data.astype(cp.float32, copy=False),
-            Xg.indices.astype(cp.int32, copy=False),
-            Xg.indptr.astype(cp.int32, copy=False),
+            indices,
+            indptr,
             code_slice,
             group,
             np.int32(n_pool),

@@ -80,6 +80,10 @@ def test_spmv_matches_cusparse_and_repeats_bitwise():
     for _ in range(4):
         assert bool((_spmm(X, B) == outm).all())
 
+    X64 = cusp.csr_matrix._from_parts(X.data, X.indices.astype(cp.int64), X.indptr.astype(cp.int64), shape=X.shape)
+    assert bool((_spmv(X64, v, cp.empty(X.shape[0], dtype=cp.float32)) == out).all())
+    assert bool((_spmm(X64, B) == outm).all())
+
 
 @pytest.fixture(scope="module")
 def reference():

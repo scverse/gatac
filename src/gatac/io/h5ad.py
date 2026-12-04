@@ -41,9 +41,9 @@ def read_h5ad(
     to_gpu
         Return ``X`` and the CSR layers as cupy CSR matrices in GPU memory,
         as rapids-singlecell takes them, rather than scipy CSR matrices in
-        host memory. cupy's sparse matrices hold floats, int32 indices and
-        at most 2³¹ − 1 entries: integer counts become float32. ``raw.X``
-        stays in host memory.
+        host memory. cupy's sparse matrices hold floats (integer counts
+        become float32), with int32 index arrays when ``nnz <= 2³¹ − 1``
+        and int64 otherwise. ``raw.X`` stays in host memory.
     **kwargs
         Other arguments of :func:`anndata.io.read_h5ad` (``as_sparse``, ...):
         anndata then reads the whole file.
